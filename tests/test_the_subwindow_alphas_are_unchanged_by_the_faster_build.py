@@ -10,7 +10,7 @@ import random
 from taos.im.validator.debeta import book_alphas_by_subwindow
 
 
-# The function as shipped before row 39, verbatim.
+# The function as shipped before the faster build, verbatim.
 def _reference(mtm_hist, invsum_hist, invn_hist, drift_hist, t_start, t_end, k):
     """The windowed alpha per (uid, book) in each of k equal sub-windows of [t_start, t_end].
 

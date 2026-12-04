@@ -5,6 +5,7 @@ Finance agent instruction classes: limit/market order placement, order
 cancellation, position closing, and agent reset for the intelligent markets protocol.
 """
 from pydantic import field_validator, PositiveFloat, NonNegativeInt, PositiveInt, NonNegativeFloat, Field, ConfigDict
+from pydantic import model_validator
 from typing import Literal, Annotated
 from taos.im.protocol.simulator import *
 from taos.common.protocol import AgentInstruction, BaseModel
@@ -29,12 +30,14 @@ class FinanceAgentInstruction(AgentInstruction):
         delay (NonNegativeInt): The processing delay to be assigned to the instruction. 
             This is set by validators based on the actual response time of the miner, and determines 
             how many simulation steps will elapse after submission before the agent instruction is processed.
-        type (Literal["PLACE_ORDER_MARKET", "PLACE_ORDER_LIMIT", "CANCEL_ORDERS", "CLOSE_POSITIONS", "RESET_AGENT"]): 
+        type (Literal["PLACE_ORDER_MARKET", "PLACE_ORDER_LIMIT", "CANCEL_ORDERS", "REPLACE_ORDER", "CLOSE_POSITIONS",
+            "RESET_AGENT"]):
             String identifier for the type of the submitted instruction in the simulator.
     """
     agentId: UInt32
     delay: DelayInt = 0
-    type: Literal["PLACE_ORDER_MARKET", "PLACE_ORDER_LIMIT", "CANCEL_ORDERS", "CLOSE_POSITIONS", "RESET_AGENT"]
+    type: Literal["PLACE_ORDER_MARKET", "PLACE_ORDER_LIMIT", "CANCEL_ORDERS", "REPLACE_ORDER", "CLOSE_POSITIONS",
+                  "RESET_AGENT"]
     
     def serialize(self) -> dict:
         """Serialize this instruction to the wire dict the engine consumes.
@@ -234,6 +237,110 @@ class PlaceLimitOrderInstruction(PlaceOrderInstruction):
     def __str__(self):
         return f"{'BUY ' if self.direction == OrderDirection.BUY else 'SELL'} {f'{1+self.leverage:.2f}x' if self.leverage > 0 else ''}{self.quantity}@{self.price} ON BOOK {self.bookId}"
     
+# The fields a replace does not carry, at the values that mean "not set": the engine gives the replacement the old
+# order's delegate and loan settlement, and stop-loss, take-profit, leverage and a slippage limit are not in the
+# first cut.
+_REPLACE_LEFT_OUT = {
+    "stop_loss": None, "stopLoss": None, "take_profit": None, "takeProfit": None, "leverage": 0.0,
+    "settleFlag": int(LoanSettlementOption.NONE), "delegate": "", "max_slippage": None,
+}
+
+
+class ReplaceOrderInstruction(FinanceAgentInstruction):
+    """
+    Class representing an instruction by an agent to replace a resting limit order in one step.
+
+    The engine cancels the order named by `orderId` and places the replacement at the back of its price level, or
+    moves nothing. On success the agent is told the cancel of the old order and the placement of the replacement,
+    both under the replacement's clientOrderId; a refusal arrives as an ERDRO notice, and the old order still rests.
+    The replacement must be on the old order's book and side. It keeps the old order's delegate and loan settlement;
+    stop-loss, take-profit, leverage and a slippage limit cannot be given on a replace. A replace that only shrinks
+    an order and wants to keep its place in the queue is a cancel with a volume instead.
+
+    Attributes:
+        type (Literal['REPLACE_ORDER']): Fixed to 'REPLACE_ORDER'.
+        bookId (UInt32): The book of the order replaced and of its replacement.
+        orderId (UInt32): The simulator-assigned ID of the resting order to replace.
+        direction (Literal[OrderDirection.BUY, OrderDirection.SELL]): The side of the order replaced and of its
+            replacement.
+        quantity (PositiveFloat): The replacement's size, in `currency`.
+        price (PositiveFloat): The replacement's price.
+        clientOrderId (UInt32 | None): The replacement's client-assigned ID.
+        stp: Self-trade prevention for the replacement, as on a limit order.
+        postOnly (bool): Post-only for the replacement, as on a limit order.
+        timeInForce: Time in force for the replacement; the old order's deadline is not carried.
+        expiryPeriod (WirePositiveInt | None): The replacement's expiry period, with `timeInForce = TimeInForce.GTT`.
+        currency (Literal[OrderCurrency.BASE, OrderCurrency.QUOTE]): The currency of `quantity`.
+        allow_partial (bool): As on a placement; false refuses a fill short of the whole size.
+    """
+    model_config = ConfigDict(populate_by_name=True)
+
+    type: Literal['REPLACE_ORDER'] = 'REPLACE_ORDER'
+    bookId: UInt32
+    orderId: UInt32
+    direction: Literal[OrderDirection.BUY, OrderDirection.SELL]
+    quantity: PositiveFloat = Field(alias="volume")
+    price: PositiveFloat
+    clientOrderId: UInt32 | None = None
+    stp: Literal[STP.CANCEL_OLDEST, STP.CANCEL_NEWEST, STP.CANCEL_BOTH,
+                 STP.DECREASE_CANCEL] = Field(default=STP.CANCEL_OLDEST, alias="stpFlag")
+    postOnly: bool = False
+    timeInForce: Literal[TimeInForce.GTC, TimeInForce.GTT, TimeInForce.IOC, TimeInForce.FOK] = TimeInForce.GTC
+    expiryPeriod: WirePositiveInt | None = None
+    currency: Literal[OrderCurrency.BASE, OrderCurrency.QUOTE] = OrderCurrency.BASE
+    allow_partial: bool = Field(default=True, alias="allowPartial")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_fields_a_replace_does_not_carry(cls, data):
+        """A replace naming a delegate, a loan settlement, leverage, a stop-loss, a take-profit or a slippage limit is
+        invalid rather than placed without it: dropping the field silently would place an order the miner did not
+        ask for."""
+        if isinstance(data, dict):
+            for name, unset in _REPLACE_LEFT_OUT.items():
+                value = data.get(name)
+                if value is not None and value != unset:
+                    raise ValueError(f"{name} cannot be given on a replace (got {value!r})")
+        return data
+
+    @field_validator("stp", mode="before")
+    @classmethod
+    def _force_self_trade_prevention(cls, v):
+        """NO_STP is coerced to CANCEL_OLDEST, as on a placement: self-trade prevention is not a miner's to disable."""
+        try:
+            if int(v) == int(STP.NO_STP):
+                return STP.CANCEL_OLDEST
+        except (TypeError, ValueError):
+            pass
+        return v
+
+    def payload(self) -> dict:
+        """The replace the engine expects under ``payload``: the old order's id and the replacement's limit fields
+        under the limit payload's msgpack names ("stp" is the msgpack name of the engine's stpFlag).
+
+        Returns:
+            dict: The order replaced and every field of its replacement.
+        """
+        return {
+            "orderId": self.orderId,
+            "direction": self.direction,
+            "volume": self.quantity,
+            "price": self.price,
+            "bookId": self.bookId,
+            "currency": self.currency,
+            "clientOrderId": self.clientOrderId,
+            "postOnly": self.postOnly,
+            "allowPartial": self.allow_partial,
+            "timeInForce": self.timeInForce,
+            "expiryPeriod": self.expiryPeriod,
+            "stp": self.stp,
+        }
+
+    def __str__(self):
+        side = 'BUY' if self.direction == OrderDirection.BUY else 'SELL'
+        return f"REPLACE ORDER #{self.orderId} WITH {side} {self.quantity}@{self.price} ON BOOK {self.bookId}"
+
+
 class CancelOrderInstruction(BaseModel):
     """
     Class representing an instruction by an agent to cancel an open limit order.

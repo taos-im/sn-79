@@ -19,6 +19,7 @@ scikit-learn
 posix-ipc
 zstandard
 aiofiles
+py_ecc>=7.0  # the fundamental seed's quicknet signature check where the chainlayer is absent (pure Python)
 # fastapi/uvicorn/httpx are CORE, not optional extras: the validator imports all three unguarded
 # (neurons/validator.py, validator/report.py) and taos.common.agents pulls fastapi on every agent
 # path. Below the optional marker they land in the extra and a plain `pip install -e .` validator

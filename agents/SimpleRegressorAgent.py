@@ -13,6 +13,7 @@ from threading import Thread
 from collections import defaultdict
 
 from taos.common.agents import launch
+from taos.im.agents import parse_history_books
 from taos.im.agents.ai.regressor import FinanceSimulationAIRegressorAgent
 from taos.im.protocol.models import *
 from taos.im.protocol.instructions import *
@@ -31,6 +32,7 @@ Strategy Config
 ---------------------------------------------------------------
 Order Quantity             : {self.quantity}
 Order Expiry               : {self.expiry_period}ns
+Books Traded               : {self.books if self.books is not None else 'all'}
 Signal Threshold           : {self.signal_threshold}
 Model                      : {self.model}
 Model Parameters:
@@ -53,6 +55,10 @@ Output Directory           : {self.output_dir}
         """
         # Quantity of BASE to attempt to buy/sell at each round
         self.quantity = self.config.quantity if hasattr(self.config,'quantity') else 1.0
+        # The books it trades: a count (the first so many ids of each state) or ids ("3,5,8"); 0 for every book. Each
+        # book costs tens of milliseconds a state, so over every book of a large layout a response outlasts the
+        # validator's round; the example trades the first 16 by default.
+        self.books = parse_history_books(getattr(self.config, 'books', 16))
         # Expiry period for limit orders in simulation nanoseconds
         self.expiry_period = self.config.expiry_period if hasattr(self.config,'expiry_period') else 120e9
 
@@ -203,7 +209,13 @@ Output Directory           : {self.output_dir}
         response = self.make_response()  # mode-aware: emits exchange or simulation instructions
         start = time.time()
 
-        for book_id, book in state.books.items():
+        book_ids = sorted(state.books)
+        if isinstance(self.books, int):
+            book_ids = book_ids[:self.books]
+        elif self.books is not None:
+            book_ids = [b for b in book_ids if b in self.books]
+        for book_id in book_ids:
+            book = state.books[book_id]
             price_dec = self.price_decimals(book_id)   # the book's own grid: each asset class quotes to its own decimals
             qty = self.round_volume(book_id, max(self.quantity, self.min_order_size(book_id)))   # the book's own floor
             bestBid = book.bids[0].price if book.bids else 0.0

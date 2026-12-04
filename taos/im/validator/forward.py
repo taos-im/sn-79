@@ -37,7 +37,9 @@ from taos.im.neurons.validator import Validator
 from taos.im.protocol import FinanceAgentResponse, FinanceEventNotification, MarketSimulationStateUpdate
 from taos.im.protocol.instructions import *
 from taos.im.validator.delays import latency_profile, max_instruction_delay_ns, set_delays
-from taos.im.validator.block_stats import block_row, bump, sent_counts, note_otr, messages_per_fill  # noqa: F401
+from taos.im.validator.block_stats import (  # noqa: F401
+    DROP_REASONS, block_row, bump, sent_counts, note_otr, messages_per_fill,
+)
 from taos.im.utils import duration_from_timestamp
 
 
@@ -63,11 +65,12 @@ async def read_notify_byte(fd, timeout):
         loop.remove_reader(fd)
 
 
-_PLACEMENT_ANSWERS = frozenset({"RDPOL", "RDPOM", "ERDPOL", "ERDPOM"})
+_PLACEMENT_ANSWERS = frozenset({"RDPOL", "RDPOM", "ERDPOL", "ERDPOM", "ERDRO"})
 _CANCEL_ANSWERS = frozenset({"RDCO", "ERDCO"})
 _FILL_EVENTS = frozenset({"ET", "EVENT_TRADE"})
-_FILL_SEEN_CAP = 200000   # (uid, book, trade id) keys kept to count a redelivered exchange fill once; the oldest half goes when full
-_CANCEL_PENDING_CAP = 200000   # (uid, book, order id) of cancels sent and not yet answered; the oldest half goes when full
+# sized for four classes of 96 books (384): one and a half times the 200,000 that served 256
+_FILL_SEEN_CAP = 300000   # (uid, book, trade id) keys kept to count a redelivered exchange fill once; the oldest half goes when full
+_CANCEL_PENDING_CAP = 300000   # (uid, book, order id) of cancels sent and not yet answered; the oldest half goes when full
 
 
 def _field(obj, name):
@@ -115,8 +118,15 @@ def update_placement_stats(self: Validator, notices: dict | None, ts=None) -> No
     and a cancel answer once per order; the simulation delivers each once."""
     dedup = getattr(getattr(self, 'engine', None), 'mode', 'simulation') == 'exchange'
     seen = self.__dict__.setdefault('_fill_notice_seen', {}) if dedup else None
+    from taos.im.validator.ranges import is_bound_trader
+    counted = traders = 0
     for uid, uid_notices in (notices or {}).items():
+        if is_bound_trader(int(uid)):
+            traders += 1
+            continue   # a bound trader's answers count toward no miner's stats and no order-to-trade reading
+        counted += 1
         st = block_row(self.miner_stats, uid)
+        st['answer_states'] = st.get('answer_states', 0) + 1
         for n in uid_notices or ():
             y = n.get('y') if isinstance(n, dict) else getattr(n, 'y', None)
             if y in _FILL_EVENTS:
@@ -136,6 +146,11 @@ def update_placement_stats(self: Validator, notices: dict | None, ts=None) -> No
                 continue
             if y not in _PLACEMENT_ANSWERS:
                 continue
+            if y == 'ERDRO':
+                # a refused replace moved nothing: the order it named still rests and its cancel is never answered
+                pending = self.__dict__.get('_cancel_pending')
+                if pending is not None:
+                    pending.pop((uid, _field(n, 'b'), _field(n, 'o')), None)
             if y.startswith('E'):
                 st['refused'] = st.get('refused', 0) + 1
                 m = n.get('m') if isinstance(n, dict) else getattr(n, 'm', '')
@@ -144,6 +159,8 @@ def update_placement_stats(self: Validator, notices: dict | None, ts=None) -> No
             else:
                 st['placed'] = st.get('placed', 0) + 1
                 note_otr(self, uid, 'msg', ts)
+    # one line per state read, so the states the counting reads can be paired with the states the query sent
+    bt.logging.debug(f"[PLACEMENT-COUNT] ts={ts} uids={counted} traders={traders}")
 
 
 def update_sent_stats(self: Validator, responses) -> None:
@@ -164,17 +181,64 @@ def take_sent(self: Validator, rows: dict, named) -> None:
         for name, n in row.items():
             if n:
                 bump(self.miner_stats, uid, name, n)
+        if row.get('placements_sent'):
+            bump(self.miner_stats, uid, 'sent_rounds', 1)
     for uid, book, oid in named:
         _remember(pending, (uid, book, oid), _CANCEL_PENDING_CAP)
 
 
+DROP_RECORD_CAP = 10_000   # admission drops kept on the validator, newest last
+
+
 def update_dropped_stats(self: Validator, result: dict | None) -> None:
-    """Adds the instructions the query service dropped this round under its caps (the volume cap, the per-book
-    instruction cap) to each miner's block, from the service's validation stats."""
-    dropped = ((result or {}).get('validation_stats') or {}).get('dropped') or {}
-    for uid, n in dropped.items():
+    """Adds the instructions the query service dropped this round at admission to each miner's block, in all and by
+    reason, and keeps each drop as an event with the round and the state's time: the record, which
+    the ingest payload carries this round (admission_drops_payload) and the miner's notice reads."""
+    stats = (result or {}).get('validation_stats') or {}
+    for uid, n in (stats.get('dropped') or {}).items():
         if n:
             bump(self.miner_stats, uid, 'dropped', int(n))
+    record = self.__dict__.setdefault('admission_drops', deque(maxlen=DROP_RECORD_CAP))
+    this_round = []
+    rnd = getattr(self, 'step', None)
+    ts = getattr(getattr(self, 'last_state', None), 'timestamp', None)
+    for d in stats.get('drops') or []:
+        n = int(d.get('count') or 1)
+        reason = str(d.get('reason') or 'unknown')
+        if reason in DROP_REASONS and d.get('uid') is not None:
+            bump(self.miner_stats, d.get('uid'), f'dropped_{reason}', n)
+        event = {**d, 'count': n, 'round': rnd, 'ts': ts}
+        record.append(event)
+        this_round.append(event)
+    self._admission_drops_round = this_round
+
+
+def admission_drops_payload(self: Validator) -> list:
+    """This round's admission drops for the ingest payload, each with uid, book, type, reason, count, round and ts."""
+    return [dict(e) for e in (getattr(self, '_admission_drops_round', None) or [])]
+
+
+def inject_admission_drop_notices(self: Validator, synapse) -> None:
+    """Tells each owner of an instruction dropped at admission, with the next state update: one 'EDA' notice per
+    drop (InstructionDroppedEvent: book, instruction type, reason, count, round), appended to the uid's notices on
+    the state about to be sent and stamped with its time; told once (the round's events are taken)."""
+    events = getattr(self, '_admission_drops_round', None) or []
+    if not events:
+        return
+    self._admission_drops_round = []
+    notices = getattr(synapse, 'notices', None)
+    if notices is None:
+        notices = synapse.notices = {}
+    ts = getattr(synapse, 'timestamp', None)
+    for e in events:
+        try:
+            uid = int(e.get('uid'))
+        except (TypeError, ValueError):
+            continue
+        notices.setdefault(uid, []).append({
+            'y': 'EDA', 't': ts, 'a': uid, 'b': e.get('book'), 'k': e.get('type'), 'm': str(e.get('reason') or ''),
+            'n': int(e.get('count') or 1), 'r': e.get('round'),
+        })
 
 
 def update_query_wait(self: Validator, result: dict | None) -> None:
@@ -290,6 +354,7 @@ async def forward(self, synapse: MarketSimulationStateUpdate) -> List[FinanceAge
 
         data_start = time.time()
         extended_metagraph = self.get_extended_metagraph()
+        inject_admission_drop_notices(self, synapse)
         request_data = {
             'books': synapse.books,
             'accounts': synapse.accounts,

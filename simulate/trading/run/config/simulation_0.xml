@@ -10,7 +10,7 @@
             maxLeverage="4" maxLoan="10000" maintenanceMargin="0.10" maxOpenOrders="100"
             initialPrice="300.0" minOrderSize="0.25" maxPriceBand="0.10">
 		    <FeePolicy type="dynamic" historySlots="300"
-                makerFee="0.000" takerFee="0.00023" maxMakerRate="0.015" maxTakerRate="0.015"
+                makerFee="0.000" takerFee="0.00023" maxMakerRate="0.001" maxTakerRate="0.001"
                 targetMTR="0.4" shapeMakerFee="2" shapeMakerRebate="2"/>
             <Books instanceCount="16" maxDepth="21" detailedDepth="5">
                 <Processes>

@@ -328,7 +328,20 @@ class MarketEngine(ABC):
             try:
                 instrs = await self._fetch_external_orders()
                 if instrs:
+                    import time as _time
+
+                    fetched = _time.time_ns()
+                    for instr in instrs:
+                        if isinstance(instr, dict):
+                            instr.setdefault("_fetchedNs", fetched)
                     self._external_buffer.extend(instrs)
+                # Engine-specific poll hooks, when the engine defines them.
+                poll_binds = getattr(self, "_poll_bind_feed", None)
+                if poll_binds is not None:
+                    await poll_binds()
+                poll_trading_uids = getattr(self, "_poll_trading_uids", None)
+                if poll_trading_uids is not None:
+                    await poll_trading_uids()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -362,10 +375,11 @@ class MarketEngine(ABC):
             bound = min(MAX_INSTRUCTION_DELAY, max_instruction_delay_ns(validator.config)) if validator is not None else MAX_INSTRUCTION_DELAY
         except (AttributeError, TypeError, ValueError):
             bound = MAX_INSTRUCTION_DELAY
-        unstamped, late, delay_max = 0, 0, 0
+        unstamped, late, restamped, delay_max = 0, 0, 0, 0
         for instr in instrs:
             if isinstance(instr, dict):
                 received = instr.pop("receivedNs", None)
+                fetched = instr.pop("_fetchedNs", None)
                 if received is None:
                     unstamped += 1
                     open_ns = None
@@ -379,11 +393,27 @@ class MarketEngine(ABC):
                             late += 1
                     except (TypeError, ValueError):
                         pass
+                # a receipt stamp that is absent, malformed, before every kept open or after this open is
+                # re-stamped at the fetch time (or this open), the back of the round, never 0
+                try:
+                    r = int(received)
+                except (TypeError, ValueError):
+                    r = None
+                if open_ns is None or r is None or r > int(self._round_open_ns):
+                    restamped += 1
+                    try:
+                        f = int(fetched)
+                    except (TypeError, ValueError):
+                        f = None
+                    open_ns = previous_open if previous_open is not None else int(self._round_open_ns)
+                    received = f if f is not None and open_ns <= f <= int(self._round_open_ns) else int(self._round_open_ns)
                 instr["delay"] = queued_order_delay(received, open_ns, bound)
                 delay_max = max(delay_max, int(instr["delay"]))
         # what this round's drain handed over, read by the validator's gauges:
         # late counts the receipts before the previous open, how often the poller lagged a drain
-        self.queued_order_counts = {"drained": len(instrs), "unstamped": unstamped, "late": late, "delay_max_ns": delay_max}
+        # restamped counts the receipts the drain re-stamped (absent, malformed, before every kept open, in the future)
+        self.queued_order_counts = {"drained": len(instrs), "unstamped": unstamped, "late": late, "restamped": restamped,
+                                    "delay_max_ns": delay_max}
         return instrs
 
     def _stop_external_poller(self) -> None:

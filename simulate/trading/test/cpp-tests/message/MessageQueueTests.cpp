@@ -106,3 +106,26 @@ TEST(MessageQueueTest, MarginCallPriority)
 }
 
 //-------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------
+
+TEST(MessageQueueTest, AnExpiryRunsFirstAmongEqualArrivals)
+{
+    // A GTT order lives until its period elapses, so at the deadline its expiry runs before any other message
+    // arriving at the same instant, even one queued earlier; otherwise that message could fill the order at the
+    // deadline. Arrival order is unchanged otherwise, and margin calls keep their priority.
+    MessageQueue messageQueue;
+    messageQueue.push(Message::create(0, 5, "foo", "bar", "PLACE_ORDER_MARKET", MessagePayload::create<EmptyPayload>()));
+    messageQueue.push(Message::create(0, 5, "foo", "bar", "DISTRIBUTED_PLACE_ORDER_LIMIT", MessagePayload::create<EmptyPayload>()));
+    messageQueue.push(Message::create(5, 5, "bar", "bar", "EXPIRE_ORDERS", MessagePayload::create<EmptyPayload>()));
+    messageQueue.push(Message::create(5, 5, "bar", "bar", "DISTRIBUTED_EXPIRE_ORDERS", MessagePayload::create<EmptyPayload>()));
+    messageQueue.push(Message::create(0, 4, "foo", "bar", "EARLIER", MessagePayload::create<EmptyPayload>()));
+
+    std::vector<std::string> popped;
+    while (!messageQueue.empty()) {
+        popped.push_back(messageQueue.top()->type);
+        messageQueue.pop();
+    }
+    EXPECT_THAT(popped, testing::ElementsAre(
+        "EARLIER", "EXPIRE_ORDERS", "DISTRIBUTED_EXPIRE_ORDERS", "PLACE_ORDER_MARKET", "DISTRIBUTED_PLACE_ORDER_LIMIT"));
+}

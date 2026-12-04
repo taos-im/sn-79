@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <taosim/matching/OrderPlacementValidator.hpp>
+#include <taosim/matching/SLTPSign.hpp>
 
 #include "MultiBookExchangeAgent.hpp"
 #include "Simulation.hpp"
@@ -125,6 +126,9 @@ OrderPlacementValidator::ExpectedResult
     
     if (payload->leverage < 0_dec || payload->leverage > maxLeverage) {
         return std::unexpected{OrderErrorCode::INVALID_LEVERAGE};
+    }
+    if (!sltpOnItsSide(payload->direction, payload->stopLoss, payload->takeProfit)) {
+        return std::unexpected{OrderErrorCode::SLTP_WRONG_SIDE};
     }
     if (payload->volume <= 0_dec) {
         return std::unexpected{OrderErrorCode::INVALID_VOLUME};
@@ -405,6 +409,9 @@ OrderPlacementValidator::ExpectedResult
     if (payload->leverage < 0_dec || payload->leverage > maxLeverage) {
         return std::unexpected{OrderErrorCode::INVALID_LEVERAGE};
     }
+    if (!sltpOnItsSide(payload->direction, payload->stopLoss, payload->takeProfit)) {
+        return std::unexpected{OrderErrorCode::SLTP_WRONG_SIDE};
+    }
     if (payload->volume <= 0_dec) {
         return std::unexpected{OrderErrorCode::INVALID_VOLUME};
     }
@@ -448,6 +455,24 @@ OrderPlacementValidator::ExpectedResult
         }
     }
 
+
+    // A MINER'S CROSSING LIMIT THAT THE BAND STOPS BEFORE ANY LEVEL is refused with a reason of its own:
+    // matching does not start on an opposite level beyond the band, and the order was acknowledged and then dropped,
+    // its owner never told. Background agents keep the drop, now recorded as a cancel in the book: a refusal would
+    // change how they act, and with it the calibration.
+    if (agentId >= 0) {
+        book->sampleBandRef(m_exchange->simulation()->currentTimestamp());
+        const auto bandHi = book->bandLimit(true);
+        const auto bandLo = book->bandLimit(false);
+        const auto beyond = [&](decimal_t p) { return p > bandHi || p < bandLo; };
+        if (payload->direction == OrderDirection::BUY) {
+            if (book->sellQueue().hasActiveOrders() && book->bestAsk() <= payload->price && beyond(book->bestAsk())) {
+                return std::unexpected{OrderErrorCode::PRICE_BAND};
+            }
+        } else if (book->buyQueue().hasActiveOrders() && book->bestBid() >= payload->price && beyond(book->bestBid())) {
+            return std::unexpected{OrderErrorCode::PRICE_BAND};
+        }
+    }
 
     if (!checkTimeInForce(book, payload, agentId, 0_dec)) { //###
         return std::unexpected{OrderErrorCode::CONTRACT_VIOLATION};
@@ -535,8 +560,12 @@ OrderPlacementValidator::ExpectedResult
                     decimal_t tickVolume = util::round(tick->totalVolume(), m_params.volumeIncrementDecimals);
                     if (takerTotalPrice + tickVolume * tick->price() >= payloadTotalAmount) {
                         const decimal_t partialQuote = payloadTotalAmount - takerTotalPrice;
-                        takerTotalPrice += partialQuote;
-                        takerVolume += util::round(partialQuote / tick->price(), m_params.baseIncrementDecimals);
+                        // ON THE LOT: the book takes the order cut to the lot, so its part sized at
+                        // baseDecimals was reserved and, filled, charged for base it never received.
+                        const decimal_t partialVolume =
+                            util::round(partialQuote / tick->price(), m_params.volumeIncrementDecimals);
+                        takerTotalPrice += util::round(partialVolume * tick->price(), m_params.quoteIncrementDecimals);
+                        takerVolume += partialVolume;
                         m_exchange->simulation()->logDebug(
                             "{} | AGENT #{} BOOK {} : CALCULATED PRE-RESERVATION OF {} QUOTE ({}*{}) FOR TRADE OF BUY ORDER {}x{}@{} AGAINST {}@{}",
                             m_exchange->simulation()->currentTimestamp(), agentId, m_exchange->simulation()->bookIdCanon(book->id()), partialQuote,
@@ -560,7 +589,8 @@ OrderPlacementValidator::ExpectedResult
             takerTotalPrice = util::round(takerTotalPrice, m_params.quoteIncrementDecimals);
             if (takerVolume > 0_dec) instantTrade = true;
             const decimal_t makerTotalPrice = util::round(payloadTotalAmount - takerTotalPrice, m_params.quoteIncrementDecimals);
-            const decimal_t makerVolume = util::round(makerTotalPrice / payload->price, m_params.baseIncrementDecimals);
+            // A quote-sized rest goes on the lot, as every other rest does.
+            const decimal_t makerVolume = util::round(makerTotalPrice / payload->price, m_params.volumeIncrementDecimals);
             // RESERVE WHAT THE RESTING ORDER CAN SPEND, NOT WHAT THE PAYLOAD NAMED.
             //
             // makerTotalPrice is the quote the payload asked to spend; makerVolume is that quote
@@ -660,8 +690,12 @@ OrderPlacementValidator::ExpectedResult
                     decimal_t tickVolume = util::round(tick->totalVolume(), m_params.volumeIncrementDecimals);    
                     if (takerTotalPrice + tickVolume * tick->price() >= payloadTotalAmount) {
                         const decimal_t partialQuote = payloadTotalAmount - takerTotalPrice;
-                        takerTotalPrice += partialQuote;
-                        takerVolume += util::round(partialQuote / tick->price(), m_params.baseIncrementDecimals);
+                        // ON THE LOT: the book takes the order cut to the lot, so its part sized at
+                        // baseDecimals was reserved and, filled, charged for base it never received.
+                        const decimal_t partialVolume =
+                            util::round(partialQuote / tick->price(), m_params.volumeIncrementDecimals);
+                        takerTotalPrice += util::round(partialVolume * tick->price(), m_params.quoteIncrementDecimals);
+                        takerVolume += partialVolume;
                         m_exchange->simulation()->logDebug(
                             "{} | AGENT #{} BOOK {} : CALCULATED PRE-RESERVATION OF {} BASE FOR TRADE OF BUY QUOTE-BASED ORDER {}x{}@{} AGAINST {}@{} | pta:{} pq:{}",
                             m_exchange->simulation()->currentTimestamp(), agentId, m_exchange->simulation()->bookIdCanon(book->id()),
@@ -681,8 +715,9 @@ OrderPlacementValidator::ExpectedResult
             }
             takerVolume = util::round(takerVolume, m_params.baseIncrementDecimals);
             if (takerVolume > 0_dec) instantTrade = true;
+            // A quote-sized rest goes on the lot, as every other rest does.
             const decimal_t makerVolume = util::round(
-                (payloadTotalAmount - takerTotalPrice) / payload->price, m_params.baseIncrementDecimals) ;
+                (payloadTotalAmount - takerTotalPrice) / payload->price, m_params.volumeIncrementDecimals);
             m_exchange->simulation()->logDebug(
                 "{} | AGENT #{} BOOK {} : CALCULATED PRE-RESERVATION OF {} BASE @{} FOR PLACE OF BUY ORDER {}x{}@{}",
                 m_exchange->simulation()->currentTimestamp(), agentId, m_exchange->simulation()->bookIdCanon(book->id()), makerVolume, payload->price,
@@ -975,6 +1010,20 @@ bool OrderPlacementValidator::checkFOK(
     AgentId agentId,
     decimal_t takerFeeRate) const noexcept
 {
+    // THE BAND BOUNDS THE FILL AS MATCHING BOUNDS IT. Matching samples the band's reference, stops a buy
+    // at the upper edge and does not start on an ask below the lower edge (Book::processAgainstTheSellQueue), and the
+    // sell mirror; walked to the order's own limit alone, the check accepted a FOK that then filled in part. With the
+    // band off both edges are unbounded and the check is the order's limit, as before.
+    book->sampleBandRef(m_exchange->simulation()->currentTimestamp());
+    const auto bandHi = book->bandLimit(true);
+    const auto bandLo = book->bandLimit(false);
+    const auto buyBeyond = [&](decimal_t levelPrice) {
+        return levelPrice > std::min(payload->price, bandHi) || levelPrice < bandLo;
+    };
+    const auto sellBeyond = [&](decimal_t levelPrice) {
+        return levelPrice < std::max(payload->price, bandLo) || levelPrice > bandHi;
+    };
+
     if (payload->postOnly) [[unlikely]] {
         return false;
     }
@@ -998,7 +1047,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1011,7 +1060,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1028,7 +1077,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1041,7 +1090,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1058,7 +1107,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1071,7 +1120,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1089,7 +1138,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1106,7 +1155,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1127,7 +1176,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         const auto tickVolume = util::round(
                             tick->totalVolume() * feeCoeff, m_params.volumeIncrementDecimals);
@@ -1137,7 +1186,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         const auto tickVolume = util::round(
                             tick->totalVolume(), m_params.volumeIncrementDecimals);
@@ -1158,7 +1207,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1172,7 +1221,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1189,7 +1238,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1203,7 +1252,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1220,7 +1269,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1234,7 +1283,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1252,7 +1301,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1270,7 +1319,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         auto it = ranges::find_if(
                             activeOrders, [&](auto order) { return order->id() == tick->id(); });
@@ -1291,7 +1340,7 @@ bool OrderPlacementValidator::checkFOK(
             if (payload->direction == OrderDirection::BUY) {
                 const auto feeCoeff = util::decInv1p(takerFeeRate);
                 for (const auto& level : nonZeroLevelsView(book->sellQueue())) {
-                    if (level.price() > payload->price) return false;
+                    if (buyBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         const auto tickVolume = util::round(
                             tick->totalVolume() * tick->price() * feeCoeff,
@@ -1302,7 +1351,7 @@ bool OrderPlacementValidator::checkFOK(
                 }
             } else {
                 for (const auto& level : nonZeroLevelsView(book->buyQueue()) | ranges::views::reverse) {
-                    if (level.price() < payload->price) return false;
+                    if (sellBeyond(level.price())) return false;
                     for (const auto& tick : level) {
                         const auto tickVolume = util::round(
                             tick->totalVolume() * tick->price(), m_params.quoteIncrementDecimals);

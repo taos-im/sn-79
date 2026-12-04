@@ -460,7 +460,10 @@ def test_the_stop_fits_inside_the_kill_timeout():
     mode, the wait for the engine's last state and the save together leave the teardown at least five seconds of it."""
     from taos.im.validator.http_surface import API_GRACEFUL_SHUTDOWN_S
 
-    assert API_GRACEFUL_SHUTDOWN_S + C.STOP_LISTEN_WAIT_S + C.STOP_SAVE_TIMEOUT_S <= 55
+    # pm2 kills the validator 90 s after the stop signal (run_validator.sh and the other launchers); the stop save's
+    # budget covers a large state's save, the rest is the teardown's
+    assert C.STOP_SAVE_TIMEOUT_S >= 60
+    assert API_GRACEFUL_SHUTDOWN_S + C.STOP_LISTEN_WAIT_S + C.STOP_SAVE_TIMEOUT_S <= 85
 
 
 def _exchange_validator(tmp_path):

@@ -41,7 +41,7 @@ from taos.im.protocol.instructions import PlaceLimitOrderInstruction as SimLimit
 from taos.im.protocol.models import STP
 
 _BASE = dict(agentId=171, bookId=5, direction=0, price=0.01, clientOrderId=None)
-_EX = dict(_BASE, delegate="5EfGWygxcnCZQiFjD3fi9A15MmFzNXeqwdirEUzPyUcDRKdz")
+_EX = dict(_BASE, delegate="5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY")
 
 _CLASSES = [
     pytest.param(SimLimitOrder, _BASE, id="simulation"),

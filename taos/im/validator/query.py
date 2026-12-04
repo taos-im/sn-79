@@ -319,6 +319,19 @@ def prebuild_request(request_data, own_hotkey, level, engine, parallel_workers):
             'books_blob': books, 'axon_synapses': synapses}
 
 
+def _drop_event(uid, instruction, reason: str, hotkey=None) -> dict:
+    """An instruction dropped at admission, as the record and the miner's notice carry it: the
+    uid, its signing hotkey, the book, the instruction's type and client order id, the order as sent (the
+    instruction's wire payload) and the reason."""
+    try:
+        sent = instruction.payload()
+    except Exception:
+        sent = None
+    return {'uid': uid, 'hotkey': hotkey, 'book': getattr(instruction, 'bookId', None),
+            'type': getattr(instruction, 'type', None), 'client_order_id': getattr(instruction, 'clientOrderId', None),
+            'sent': sent, 'reason': reason}
+
+
 class QueryService:
     """Out-of-process miner querying: fans a synapse out to axons and returns the responses.
 
@@ -494,8 +507,10 @@ class QueryService:
             book_count = request_data.get('book_count', len(request_data['books']))
             capital_turnover_cap = request_data.get('capital_turnover_cap', 10.0)
             dropped = {}
+            drops = []   # each drop as an event: uid, book, instruction type and reason
             if self is not None:   # the method is also called unbound, with no service, by the book-id and skip tests
                 self._dropped_instructions = dropped   # per uid, the instructions the caps drop this round
+                self._dropped_detail = drops
             max_instructions_per_book = request_data.get('max_instructions_per_book', 100)
             max_reply_instructions, max_reply_bytes = reply_bounds(book_count, max_instructions_per_book)
 
@@ -569,6 +584,8 @@ class QueryService:
                 valid_instructions = []
                 instructions_per_book = defaultdict(int)
                 invalid_agent_id = False
+                void_reason = None
+                _hotkey = getattr(getattr(synapse, 'dendrite', None), 'hotkey', None)
                 volume_cap_logged = False
                 delay_logged = False
                 uid_cap = volume_cap
@@ -578,10 +595,13 @@ class QueryService:
                         if instruction.agentId != uid or instruction.type == 'RESET_AGENT':
                             bt.logging.warning(f"Invalid instruction submitted by agent {uid} (Mismatched Agent Ids)")
                             invalid_agent_id = True
+                            void_reason = 'reset' if instruction.type == 'RESET_AGENT' else 'agent_id'
                             break
                         
                         if not book_id_valid(instruction.bookId):
                             bt.logging.warning(f"Invalid instruction submitted by agent {uid} (Invalid Book Id {instruction.bookId})")
+                            drops.append(_drop_event(uid, instruction, 'invalid_book', _hotkey))
+                            dropped[uid] = dropped.get(uid, 0) + 1
                             continue
 
                         if int(getattr(instruction, 'delay', 0) or 0) > max_delay_ns:
@@ -590,6 +610,7 @@ class QueryService:
                                     f"Agent {uid} asked a delay beyond the bound: delay={instruction.delay / 1e9:,.1f}s "
                                     f"> max_instruction_delay={max_delay_ns / 1e9:,.1f}s; instruction DROPPED")
                                 delay_logged = True
+                            drops.append(_drop_event(uid, instruction, 'delay_bound', _hotkey))
                             dropped[uid] = dropped.get(uid, 0) + 1
                             continue
 
@@ -605,6 +626,7 @@ class QueryService:
                                     f"(capital_turnover_cap x miner_wealth"
                                     f"{', accrued for a new uid' if uid_cap != volume_cap else ''}); instruction DROPPED")
                                 volume_cap_logged = True
+                            drops.append(_drop_event(uid, instruction, 'volume_cap', _hotkey))
                             dropped[uid] = dropped.get(uid, 0) + 1
                             continue
 
@@ -619,12 +641,18 @@ class QueryService:
                         if instructions_per_book[instruction.bookId] <= max_instructions_per_book:
                             valid_instructions.append(instruction)
                         else:
+                            drops.append(_drop_event(uid, instruction, 'per_book_cap', _hotkey))
                             dropped[uid] = dropped.get(uid, 0) + 1
                             
                     except Exception as ex:
                         bt.logging.warning(f"Error processing instruction by agent {uid}: {ex}\n{instruction}\n{traceback.format_exc()}")
                 
                 if invalid_agent_id:
+                    # the whole response is voided: one event, counted for every instruction it carried
+                    _voided = len(synapse.response.instructions)
+                    drops.append({'uid': uid, 'hotkey': _hotkey, 'book': None, 'type': None, 'client_order_id': None,
+                                  'sent': None, 'reason': void_reason or 'agent_id', 'count': _voided})
+                    dropped[uid] = dropped.get(uid, 0) + _voided
                     valid_instructions = []
                 
                 total_submitted = sum(instructions_per_book.values())
@@ -1163,6 +1191,7 @@ class QueryService:
                     "failures": failures,
                     "wait": getattr(self, "_last_wait_s", None),
                     "dropped": dict(getattr(self, "_dropped_instructions", None) or {}),
+                    "drops": list(getattr(self, "_dropped_detail", None) or []),
                 }
             }
 

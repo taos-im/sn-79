@@ -31,7 +31,7 @@ _COMMON = dict(agentId=171, bookId=5, direction=0, quantity=1.0, price=0.01, cli
 _MARKET = dict(agentId=171, bookId=5, direction=0, quantity=1.0, clientOrderId=None)
 # The exchange instruction additionally requires a delegate: the proxy ss58 that signs the on-chain leg.
 # It has no bearing on the STP question but the model will not construct without it.
-_DELEGATE = "5EfGWygxcnCZQiFjD3fi9A15MmFzNXeqwdirEUzPyUcDRKdz"
+_DELEGATE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 _EX = dict(_COMMON, delegate=_DELEGATE)
 _EX_MARKET = dict(_MARKET, delegate=_DELEGATE)
 

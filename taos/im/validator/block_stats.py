@@ -3,12 +3,19 @@
 """Each miner's per-block counters: its request stats and the engine's view of its instructions, kept in one row per
 uid, published and reset together per block of rounds (report.round_block_gauges)."""
 
+# why the query service drops an instruction at admission: a delay past the bound, a (uid, book) at
+# or over the volume cap, past the per-book cap, a book the run has not, and the two that void a whole response
+DROP_REASONS = ("delay_bound", "volume_cap", "per_book_cap", "invalid_book", "agent_id", "reset")
+
 BLOCK_COUNTERS = (
     "requests", "timeouts", "failures", "rejections",
     "placed", "refused", "refused_contract",
     "placements_sent", "cancels_sent", "cancel_orders_sent", "orders_cancelled", "orders_not_found", "stp_cancels",
     "fills", "dropped",
-)
+    # the rounds in which the uid's placements were counted as sent, and the states in which its answers were read:
+    # a state the counting skipped shows as answer_states under sent_rounds
+    "sent_rounds", "answer_states",
+) + tuple(f"dropped_{reason}" for reason in DROP_REASONS)
 
 
 def empty_block_stats() -> dict:
@@ -58,7 +65,7 @@ def note_otr(self, uid, kind: str, ts, n: int = 1) -> None:
 def dust_fill_shares(self) -> dict:
     """{uid: {takes, makes, take_share}} over the making window: the fills the uid took and made under their print's
     dust floor (the capture's per-print floor, debeta._push_floor_reference) and the takes' share of the uid's fills;
-    a uid with neither has no reading. Published per uid so the board names who prints the dust the floor excludes;
+    a uid with neither has no reading. Published per uid, naming who prints the dust the floor excludes;
     nothing is paid or discounted on it."""
     takes = getattr(self, "debeta_dusttakes", None) or {}
     makes = getattr(self, "debeta_dustmakes", None) or {}
@@ -90,7 +97,9 @@ def messages_per_fill(self) -> dict:
 def sent_counts(responses) -> tuple[dict, list]:
     """What the validator sends the engine in a round, after validation and the delays: per miner, its placements, its
     cancel instructions and the orders they name, and each named order as (uid, book, order id). Main counts it this way,
-    and the query process where it packs the orders (neuron.orders_packed), so both paths count alike."""
+    and the query process where it packs the orders (neuron.orders_packed), so both paths count alike. A replace is a
+    placement that names the order it cancels: the engine answers it with that order's cancel, which is then read as a
+    cancel asked for, not a self-trade cancel."""
     rows, named = {}, []
     for response in responses or ():
         uid = getattr(response, 'agent_id', None)
@@ -108,4 +117,9 @@ def sent_counts(responses) -> tuple[dict, list]:
                 row['cancels_sent'] = row.get('cancels_sent', 0) + 1
                 row['cancel_orders_sent'] = row.get('cancel_orders_sent', 0) + len(ids)
                 named.extend((uid, book, oid) for oid in ids)
+            elif t == 'REPLACE_ORDER':
+                row = rows.setdefault(uid, {})
+                row['placements_sent'] = row.get('placements_sent', 0) + 1
+                row['cancel_orders_sent'] = row.get('cancel_orders_sent', 0) + 1
+                named.append((uid, getattr(instruction, 'bookId', None), getattr(instruction, 'orderId', None)))
     return rows, named

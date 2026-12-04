@@ -3,11 +3,11 @@
 """Each state's accounting leaves a profile of where its time went, and the validator logs it as one line.
 
 The time logged for a state's accounting ("Agent Scores Data Updated") is wall time, and on a live validator the
-report's read and the publish run beside it in the same process: at 256 books testnet logged 0.62 s a state where the
-function alone, replayed offline on the bed's states, takes 0.08 to 0.23 s. The profile splits the function's wall
-time into its parts (the books loop, the de-beta prune, the uid loop with its order legs and inventory, the closing
-prune and rounding) and sets the thread's CPU time beside it, so a log tells the accounting's own cost from the time it
-waited for the interpreter; with the account entries and resting orders it read, the cost per entry and per order.
+report's read and the publish run beside it in the same process, so the logged time can be several times the
+function's own. The profile splits the function's wall time into its parts (the books loop, the de-beta prune, the uid
+loop with its order legs and inventory, the closing prune and rounding) and sets the thread's CPU time beside it, so a
+log tells the accounting's own cost from the time it waited for the interpreter; with the account entries and resting
+orders it read, the cost per entry and per order.
 """
 import copy
 import os

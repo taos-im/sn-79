@@ -18,10 +18,11 @@
 // (L3Serialize + json2str). Structure, key order, enum spellings, null/bool
 // conventions are identical; numbers are printed from the DECIMAL digits
 // (fmt::formatter<decimal_t>: quantum digits, trailing zeros trimmed) instead of
-// a double round-trip, which drops rapidjson's 8-decimal truncation and its
-// scientific notation for tiny values — the new text always round-trips the true
-// decimal. Line-level equality against the legacy renderer is asserted on the
-// value domain where the two conventions coincide (fractional quanta, <= 8 dp).
+// a double round-trip, which lifts rapidjson's 8-decimal clamp: digits past it are
+// kept and tiny values it clipped to 0.0 render in scientific notation — the new
+// text always round-trips the true decimal. Line-level equality against the legacy
+// renderer is asserted on the value domain where the two conventions coincide
+// (fractional quanta, <= 8 dp, >= 1e-4).
 
 using namespace taosim::literals;
 
@@ -117,7 +118,10 @@ TEST(L3FmtTests, TradeLinesMatchLegacy)
 {
     const std::vector<std::shared_ptr<TradeLogContext>> contexts{
         std::make_shared<TradeLogContext>(
-            -35, -147, 2, taosim::matching::Fees{.maker = 0_dec, .taker = DEC(0.9331155)}),
+            -35, -147, 2, taosim::matching::Fees{.maker = 0_dec, .taker = DEC(0.9331155)},
+            taosim::matching::Settlement{
+                .takerFeeBase = DEC(0.0032), .takerRefund = DEC(0.0005),
+                .quoteSettled = DEC(4056.9532)}),
         std::make_shared<TradeLogContext>(
             25, -92, 0, taosim::matching::Fees{
                 .maker = -DEC(0.05970731), .taker = DEC(0.53783318)}),
@@ -130,6 +134,26 @@ TEST(L3FmtTests, TradeLinesMatchLegacy)
             logCtx};
         EXPECT_EQ(fmtLine(item, 32, 1769), legacyLine(item, 32, 1769));
     }
+}
+
+//-------------------------------------------------------------------------
+// The resting BUY that motivated the settlement legs: a 0.06 quote maker fee at 300 is
+// docked as 0.0002 base with no round-up overshoot, and the quote that moved is stated.
+
+TEST(L3FmtTests, TradeLinesCarrySettlementLegs)
+{
+    const TradeWithLogContext item{
+        Trade::create(1, Timestamp{1}, OrderDirection::SELL, 2, 3, DEC(2.0000), DEC(300.00)),
+        std::make_shared<TradeLogContext>(
+            -3, 171, 0, taosim::matching::Fees{.maker = DEC(0.06), .taker = DEC(0.09)},
+            taosim::matching::Settlement{
+                .makerFeeBase = DEC(0.0002), .quoteSettled = DEC(600.00)})};
+
+    const auto line = fmtLine(item, 0, 1);
+    EXPECT_NE(
+        line.find(R"("fs":{"mk":0.06,"tk":0.09,"mkb":0.0002,"mkr":0.0,"tkb":0.0,"tkr":0.0},"qs":600.0)"),
+        std::string::npos) << line;
+    EXPECT_EQ(line, legacyLine(item, 0, 1));
 }
 
 //-------------------------------------------------------------------------

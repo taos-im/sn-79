@@ -12,10 +12,12 @@ from taos.im.protocol.instructions import UInt32
 from taos.im.protocol.simulator import *
 from taos.common.protocol import AgentResponse
 from taos.im.protocol.instructions import PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction, CancelOrderInstruction, ClosePositionInstruction, ClosePositionsInstruction, ResetAgentsInstruction
+from taos.im.protocol.instructions import ReplaceOrderInstruction
 from taos.im.protocol.models import OrderDirection, STP, TimeInForce, OrderCurrency, LoanSettlementOption
 
 FinanceInstruction = Annotated[
-    Union[PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction, ClosePositionsInstruction, ResetAgentsInstruction],
+    Union[PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction, ReplaceOrderInstruction,
+          ClosePositionsInstruction, ResetAgentsInstruction],
     Field(discriminator="type")
 ]
 
@@ -206,6 +208,86 @@ class FinanceAgentResponse(AgentResponse):
                 settleFlag=settlement_option,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
+            )
+        )
+
+    def replace_order(
+        self,
+        book_id: UInt32,
+        order_id: UInt32,
+        direction: OrderDirection,
+        quantity: float,
+        price: float,
+        delay: int = 0,
+        clientOrderId: UInt32 | None = None,
+        stp: STP = STP.CANCEL_OLDEST,
+        postOnly: bool = False,
+        timeInForce: TimeInForce = TimeInForce.GTC,
+        expiryPeriod: int | None = None,
+        currency: OrderCurrency = OrderCurrency.BASE,
+        allowPartial: bool = True,
+    ) -> None:
+        """
+        Add an instruction replacing a resting limit order in one step.
+
+        The engine cancels the order `order_id` and places the replacement at the back of its price level, or moves
+        nothing. On success you are told the cancel of the old order and the placement of the replacement, both under
+        the replacement's `clientOrderId`; if the replace is refused you receive an ERDRO notice
+        (`onReplaceRejected`) and the old order still rests, with the reason in its message: ORDER_NOT_FOUND (the
+        order is gone or not yours), REPLACE_MISMATCH (another book or side) or the placement's own refusal.
+        The replacement keeps the old order's settlement option; leverage, stop-loss and take-profit are not
+        available on a replace. To shrink an order and keep its place in the queue, use `cancel_order` with a
+        quantity instead.
+
+        Args:
+            book_id (UInt32): The book of the order to replace; the replacement goes on the same book.
+            order_id (UInt32): The ID of the resting order to replace.
+            direction (OrderDirection): The side of the order to replace; the replacement is on the same side.
+            quantity (float): The replacement's size.
+            price (float): The replacement's price.
+            delay (int, optional): Delay in simulation nanoseconds added to the delay your response time earns.
+            clientOrderId (UInt32 | None, optional): Client ID for the replacement.
+            stp (STP, optional): Self-trade prevention for the replacement. Defaults to STP.CANCEL_OLDEST.
+            postOnly (bool, optional): Post-only for the replacement. Defaults to False.
+            timeInForce (TimeInForce, optional): Time in force for the replacement; the old order's deadline is not
+                carried. Defaults to GTC.
+            expiryPeriod (int | None, optional): The replacement's expiry period in simulation nanoseconds, with GTT.
+            currency (OrderCurrency, optional): The currency of `quantity`. Defaults to BASE.
+            allowPartial (bool, optional): False refuses a fill short of the whole size. Defaults to True.
+
+        Returns:
+            None
+        """
+        if timeInForce == TimeInForce.GTT and not expiryPeriod:
+            bt.logging.error(
+                "Invalid replace parameters: If using TimeInForce.GTT, expiryPeriod must be specified."
+            )
+            return
+        if timeInForce in [TimeInForce.IOC, TimeInForce.FOK] and postOnly:
+            bt.logging.error(
+                "Invalid replace parameters: IOC/FOK orders cannot be postOnly."
+            )
+            return
+        if timeInForce != TimeInForce.GTT and expiryPeriod:
+            bt.logging.warning(
+                "Replace parameters: expiryPeriod is set without TimeInForce.GTT - expiry will be ignored."
+            )
+        self.add_instruction(
+            ReplaceOrderInstruction(
+                agentId=self.agent_id,
+                delay=delay,
+                bookId=book_id,
+                orderId=order_id,
+                direction=direction,
+                quantity=quantity,
+                price=price,
+                clientOrderId=clientOrderId,
+                stp=stp,
+                postOnly=postOnly,
+                timeInForce=timeInForce,
+                expiryPeriod=expiryPeriod,
+                currency=currency,
+                allow_partial=allowPartial,
             )
         )
 

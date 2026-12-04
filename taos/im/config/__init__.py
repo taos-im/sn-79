@@ -428,6 +428,23 @@ def add_im_validator_args(cls, parser):
         default=1_000_000.0,
     )
     parser.add_argument(
+        "--scoring.debeta.block_window_s",
+        type=float,
+        help="The block is read over this many simulated seconds of states, the group's uids and notional carried "
+             "across them, so a wave spread over seconds is one block; its members are the uids with fills in the "
+             "state being read. Ships at 10; 0 reads one state alone.",
+        default=10.0,
+    )
+    parser.add_argument(
+        "--scoring.debeta.block_netting",
+        type=str,
+        choices=["none", "opening"],
+        help="'opening': a block member's fill that closes against its own fills still waiting out the impact window "
+             "cancels them, so only a position-opening fill waits and a round trip inside the window earns nothing; "
+             "'none' books every block fill as a waiting row, closing legs included. Ships at 'opening'.",
+        default="opening",
+    )
+    parser.add_argument(
         "--scoring.debeta.block_impact_window_s",
         type=float,
         help="How long after a synchronous block its members' block fills stay out of their marked inventory, in "
@@ -442,6 +459,82 @@ def add_im_validator_args(cls, parser):
              "the mark then, so no taker earns the move its own fill makes while it settles; the maker side is marked "
              "at once as before. The broad form of the synchronous-block rule. 0 (the default) disables it.",
         default=0.0,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.making_alpha_offset",
+        type=float,
+        help="Offset of negative inventory alpha against MAKING credit: in each class a uid's making credit becomes "
+             "max(0, credit + offset * min(0, net alpha)), its net alpha in that class, before the making pool is "
+             "shared. Small weights already move a large share of the pool. 0 (the default) disables it.",
+        default=0.0,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.making_alpha_offset_classes",
+        type=str,
+        help="Comma-separated class names the making_alpha_offset applies to (for example simulation_2); empty (the "
+             "default) applies it in every class. Read only when making_alpha_offset is above 0.",
+        default="",
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.making_pnl_penalty",
+        type=float,
+        help="Penalty of negative mark-to-market on MAKING credit: in each class a uid's making credit becomes "
+             "max(0, credit + penalty * min(0, mark-to-market)), the mark-to-market being the sum of its inventory's "
+             "marked change in value over the class's books in the de-beta window, market drift included (the "
+             "de-beta accumulator, not realized pnl). Applied after making_alpha_offset. 0 (the default) disables it.",
+        default=0.0,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.making_quality_floor",
+        type=float,
+        help="Markout-quality floor on MAKING credit: a uid whose realized spread over its captured spread, over all "
+             "its books, is below the floor keeps no making credit in any class: the quoter whose fills are marked "
+             "against it keeps the gross spread it never earned. 0 disables it.",
+        default=0.15,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.skill_shrink",
+        type=str,
+        choices=["off", "eb", "self"],
+        help="Shrink each uid's paid SKILL weight by the noise of its estimate, per class: its weight is multiplied by "
+             "(shrunk mean per-book alpha / mean per-book alpha) ** skill_shrink_power, clamped to [0, 1], with "
+             "'eb' the empirical Bayes shrink toward zero by the class's between-uid variance and 'self' the "
+             "self-normalising shrink by the uid's own standard error (the skill_shrunk_eb and skill_shrunk_self "
+             "values the validator already publishes). Every uid is read alone; 'self' is the shrink the skill_min_t "
+             "gate reads from. 'off' pays net alpha as before.",
+        default="self",
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.skill_shrink_power",
+        type=float,
+        help="The exponent on the skill_shrink factor: 1 applies it once, 2 squares it, 0.5 halves its effect in log "
+             "terms. Read only when skill_shrink is not 'off'.",
+        default=1.0,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.skill_min_t",
+        type=float,
+        help="Pay a uid's SKILL in a class only when its mean per-book alpha there is at least this many standard "
+             "errors above zero (t read from the self-normalising shrink: se^2 = mean^3 / shrunk - mean^2). Every "
+             "uid is read alone. 0 disables it.",
+        default=2.0,
+    )
+
+
+    parser.add_argument(
+        "--scoring.debeta.skill_persist_windows",
+        type=int,
+        help="Pay a uid's SKILL in a class only when its net alpha there was positive at the last state of each of "
+             "the previous skill_persist_windows - 1 simulated hours, kept in memory per uid and class (a restart, a "
+             "new owner or a new run starts the count again). 0 or 1 (the default 0) disables it.",
+        default=0,
     )
 
     parser.add_argument(
@@ -581,9 +674,20 @@ def add_im_validator_args(cls, parser):
         type=float,
         help="Fee-aware making credit: the share of each maker fee netted from the maker's captured and realized "
              "spread on that fill (a rebate, a negative fee, adds), so the making pool pays the spread a maker earns after "
-             "the venue's charge. Stepped: 0.005 first, raised at later boundaries as maker fees fall; 0 books the gross "
-             "spread.",
+             "the venue's charge. Held at 0.005 while class 2's maker rate stays at 0.015 (the netting then three "
+             "quarters of a basis point of notional at the policy's extreme, under one basis point); raised in steps "
+             "with the fee rates as each is read live; 0 books the gross spread.",
         default=0.005,
+    )
+    parser.add_argument(
+        "--scoring.debeta.skill_fee_weight",
+        type=float,
+        help="Fee-aware skill: the share of each taker fee booked into the taker's mark-to-market on that fill (a "
+             "rebate, a negative fee, adds), so the skill half reads a taker's position net of the venue's charge, as "
+             "making_fee_weight reads a maker net of its fee: each side's fee in the half that judges that side, the "
+             "venue's maker-taker target reaching the pay on both sides. Held at 0 while the fee rates differ by class; "
+             "raised in steps with the fee rates as each is read live; 0 books the gross mark-to-market.",
+        default=0.0,
     )
     parser.add_argument(
         "--scoring.debeta.skill_min_books_share",
@@ -681,6 +785,26 @@ def add_im_validator_args(cls, parser):
         default=200,
     )
 
+    parser.add_argument(
+        "--scoring.debeta.mark_floor_k",
+        type=float,
+        help="Depth floor on the mid-quote mark (mark_mode mid): each side is read at the first level whose "
+             "cumulative size reaches mark_floor_k minimum order sizes (the book's class minOrderSize). A side whose "
+             "published levels never reach it is floored at its deepest level; a book with no known minimum keeps "
+             "its raw mid. 0 (the default) marks at the best bid and ask.",
+        default=0.0,
+    )
+
+    parser.add_argument(
+        "--scoring.debeta.mark_closeout",
+        type=str,
+        choices=["off", "publish"],
+        help="A third mark, each position valued at its close-out against the book's levels (a long walked down "
+             "the bids and a short up the asks for its size); its skill is published per uid "
+             "(debeta_skill_mark_closeout, debeta_skill_net_alpha_mark_closeout) and not paid. 'off' skips the leg. "
+             "Default 'publish'.",
+        default="publish",
+    )
     parser.add_argument(
         "--scoring.debeta.mark_mode_alt",
         type=str,
@@ -780,6 +904,30 @@ def add_im_validator_args(cls, parser):
         default=1.0,
     )
 
+    parser.add_argument(
+        "--scoring.venue_share",
+        type=float,
+        help="One mechanism for the simulation and the venues: the share s of the trading weights taken from the "
+             "exchange validator's per-uid venue scores, final = (1 - s) x simulation + s x venue, each half "
+             "normalised and the blend scaled back to the simulation's mass. 0 (the default) sets the simulation's "
+             "weights alone; above 0 pays only once the validators holding most of the stake combine the same "
+             "venue scores.",
+        default=0.0,
+    )
+    parser.add_argument(
+        "--scoring.venue_scores_url",
+        type=str,
+        help="The exchange validator's /metrics endpoint (every family) the venue scores are read from (the venue_score miner gauge per "
+             "uid with its round, block and time stamps). Empty (the default) reads nothing.",
+        default="",
+    )
+    parser.add_argument(
+        "--scoring.venue_max_age_s",
+        type=float,
+        help="A venue vector older than this many seconds is not used: the validator keeps its own weights and "
+             "flags the fallback, so a stopped exchange validator neither zeroes nor freezes the venue's miners.",
+        default=900.0,
+    )
     parser.add_argument(
         "--scoring.gentrx.simulation_share",
         type=float,
@@ -1046,6 +1194,13 @@ def add_im_validator_args(cls, parser):
     )
 
     parser.add_argument(
+        "--neuron.ship_unknown_verdicts",
+        type=int,
+        help="Exchange mode: ship a correction marked unknown for a settlement the validator cannot decide.",
+        default=1,
+    )
+
+    parser.add_argument(
         "--engine",
         type=str,
         choices=["simulation", "exchange"],
@@ -1070,6 +1225,19 @@ def add_im_validator_args(cls, parser):
         type=int,
         default=500,
         help="Exchange mode: cap on parked settled-fill notices per miner inside the redelivery window.",
+    )
+
+    parser.add_argument(
+        "--neuron.save_every_intervals",
+        type=int,
+        default=24,
+        help=(
+            "Scoring intervals between two saves of the validator state (24: two simulated minutes at the "
+            "five-second interval, the 0.6.9 default for four classes of 96 books; 12 was 0.6.8's at 256). A larger "
+            "value saves less often, so a restart loses more simulated time and each save's write costs the scoring "
+            "service less of its day; the save is asked on a scoring boundary either way. 0 or unset reads "
+            "SAVE_EVERY_INTERVALS from the environment, as before."
+        ),
     )
 
     parser.add_argument(

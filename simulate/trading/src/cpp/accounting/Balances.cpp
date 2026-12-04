@@ -4,7 +4,9 @@
  */
 #include <taosim/accounting/Balances.hpp>
 
+#include <atomic>
 #include <mutex>
+#include <optional>
 #include <set>
 
 //-------------------------------------------------------------------------
@@ -382,14 +384,29 @@ double requiredWealthAttr(
 
 //-------------------------------------------------------------------------
 
+namespace
+{
+std::atomic<uint64_t> s_localWealthRngBuilds{0};
+}  // namespace
+
+uint64_t Balances::localWealthRngBuilds() noexcept
+{
+    return s_localWealthRngBuilds.load(std::memory_order_relaxed);
+}
+
 Balances Balances::fromXML(pugi::xml_node node, const RoundParams& roundParams, std::mt19937* rng)
 {
     // A local std::random_device stream here made every run draw different starting wealth, which is
     // why two runs of an identical config diverged the moment agents began trading (~0.3s of sim time)
     // even with the simulation's own rngSeed pinned. Reproducibility is a precondition for any A/B that
     // attributes a difference to one parameter, so the caller can hand in a seeded stream instead.
-    std::mt19937 localRng{std::random_device{}()};
-    std::mt19937& wealthRng = rng ? *rng : localRng;
+    // Built only on the path with no stream: seeding it from std::random_device on every call read the
+    // device once per account per book, most of a run's opening on a host where the read retries.
+    std::optional<std::mt19937> localRng;
+    std::mt19937& wealthRng = rng ? *rng : [&]() -> std::mt19937& {
+        s_localWealthRngBuilds.fetch_add(1, std::memory_order_relaxed);
+        return localRng.emplace(std::random_device{}());
+    }();
     if (std::string_view{node.attribute("type").as_string()} == "pareto") {
         const auto scale = node.attribute("scale").as_double();
         const auto shape = node.attribute("shape").as_double();

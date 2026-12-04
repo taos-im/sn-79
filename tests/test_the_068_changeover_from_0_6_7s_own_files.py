@@ -3,7 +3,9 @@
 """The 0.6.7 to 0.6.8 changeover read from 0.6.7's own published files, against the shipped 0.6.8 layout, through
 the validator's own functions.
 
-tests/fixtures/classes_0_6_7 holds 0.6.7's layout and its three class files byte for byte. The kept 0.6.7 layout in
+tests/fixtures/classes_0_6_7 holds 0.6.7's layout and its three class files byte for byte, and
+tests/fixtures/classes_0_6_8 holds 0.6.8's layout and its four, so the test keeps reading this changeover after a later
+release changes the live class files. The kept 0.6.7 layout in
 the config folder names the live class files, so a change to a live class does not show from it; these files read the
 changeover a validator restarted on a 0.6.7 state meets. simulation_0 keeps its first 64 books and drops the rest,
 simulation_1 moves down with its records, simulation_2's market changes in 0.6.8 so its books start fresh while the
@@ -21,7 +23,7 @@ from taos.im.protocol.config import MultiAssetSimulationConfig, market_source_di
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD_DIR = ROOT / "tests" / "fixtures" / "classes_0_6_7"
-NEW_DIR = ROOT / "simulate" / "trading" / "run" / "config"
+NEW_DIR = ROOT / "tests" / "fixtures" / "classes_0_6_8"
 LAYOUT = "multiasset_simulation_0.xml"
 MBE = "Agents/MultiBookExchangeAgent"
 OLD_SHA256 = {
@@ -31,6 +33,13 @@ OLD_SHA256 = {
     "simulation_2.xml": "49ab715606e0a7f484887c85470010abf5d745cc2d0b5c19289c75a9b85c000b",
 }
 
+NEW_SHA256 = {
+    "multiasset_simulation_0.xml": "e1262f14c1820f2f20945b29d1592c9506e6ccf6d0c82fcd46b8ff6bcf3b5669",
+    "simulation_0.xml": "856e5d8ae74dfed1933aaa99dd1c24fbfe81b154e77d5ffc3a0580a5f13c7cd8",
+    "simulation_1.xml": "4e84e2f2a52faf5e6a3bd242371da2f7557f3b4c47567319ca40fd958af5ab12",
+    "simulation_2.xml": "624235c255129e0f42c1db2b8d12a584cb098823b27db3e6f7293823131fd08e",
+    "simulation_3.xml": "0f3e180c2930c3ced8aa365603b34e6ed6dd0de856e0a8469be1ae9b90527323",
+}
 
 def _parse(folder):
     return MultiAssetSimulationConfig.from_multiasset_xml(ET.parse(folder / LAYOUT).getroot(), folder)
@@ -43,6 +52,11 @@ def _change():
 def test_the_fixtures_are_0_6_7s_files_unchanged():
     for name, sha in OLD_SHA256.items():
         assert hashlib.sha256((OLD_DIR / name).read_bytes()).hexdigest() == sha, name
+
+
+def test_the_fixtures_are_0_6_8s_files_unchanged():
+    for name, sha in NEW_SHA256.items():
+        assert hashlib.sha256((NEW_DIR / name).read_bytes()).hexdigest() == sha, name
 
 
 def test_simulation_0_and_1_keep_their_markets_although_0_6_8_sends_only_changed_accounts():

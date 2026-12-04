@@ -14,6 +14,7 @@ import bittensor as bt
 from typing import Tuple
 
 import os
+import signal
 import subprocess
 import psutil
 
@@ -489,6 +490,50 @@ def _kill_simulator_processes() -> int:
     return killed_count
 
 
+# The longest a restart mid-run waits for the engine to stop on its own: past the 60 s kill timeout the validator
+# registers, so an engine reaching its stop barrier writes its shutdown checkpoint before anything is killed. At a run
+# end the run is over and the engine idles after its last step without reaching a barrier, so the wait there is short.
+STOP_WAIT_S = 65.0
+END_STOP_WAIT_S = 10.0
+
+
+def stop_wait(end: bool) -> float:
+    """How long a restart waits for the engine to stop on its own: briefly at a run end, past the kill timeout
+    mid-run."""
+    return END_STOP_WAIT_S if end else STOP_WAIT_S
+
+
+def stop_simulator(in_pm2: bool, wait_s: float) -> tuple[int, int]:
+    """Stop every simulation engine: ask each to stop (SIGINT, which the engine honours at its next barrier, writing its
+    shutdown checkpoint), wait up to wait_s for them to exit, remove the pm2 entry, then kill only what is still
+    running. The exchange engine is left running. Returns (stopped on their own, killed)."""
+    asked = []
+    for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+        try:
+            if _is_simulator_cmdline(' '.join(proc.info['cmdline'] or [])):
+                bt.logging.info(f"ASKING SIMULATOR PROCESS `{proc.info['name']}` WITH PID {proc.info['pid']} TO STOP")
+                proc.send_signal(signal.SIGINT)
+                asked.append(proc)
+        except psutil.NoSuchProcess:
+            pass
+    gone, alive = psutil.wait_procs(asked, timeout=wait_s) if asked else ([], [])
+    if in_pm2:
+        try:
+            subprocess.run(['pm2', 'delete', 'simulator'], capture_output=True, timeout=10.0)
+            time.sleep(1.0)
+        except subprocess.TimeoutExpired:
+            bt.logging.warning("PM2 delete timed out after 10s")
+    killed = 0
+    for proc in alive:
+        try:
+            proc.kill()
+            proc.wait(timeout=5.0)
+            killed += 1
+        except (psutil.NoSuchProcess, psutil.TimeoutExpired) as e:
+            bt.logging.warning(f"Error killing simulator process: {e}")
+    return len(gone), killed
+
+
 def restart_simulator(self : Validator, end : bool = False) -> None:
     """
     Stop the running simulator and start a new one, optionally resuming from checkpoint.
@@ -534,17 +579,11 @@ def restart_simulator(self : Validator, end : bool = False) -> None:
         pm2_processes = {p['name']: p for p in pm2_js}
         if 'simulator' in pm2_processes:
             bt.logging.info("STOPPING EXISTING SIMULATOR IN PM2...")
-            try:
-                subprocess.run(
-                    ['pm2', 'delete', 'simulator'],
-                    capture_output=True,
-                    timeout=10.0
-                )
-                time.sleep(1.0)
-            except subprocess.TimeoutExpired:
-                bt.logging.warning("PM2 delete timed out after 10s")
-
-        killed_count = _kill_simulator_processes()
+        # THE ENGINE STOPS BEFORE IT IS KILLED. A delete under a 10 s timeout followed by a kill ended the engine 11 s
+        # after the stop, before a mid-run engine reached its barrier and wrote its shutdown checkpoint.
+        stopped, killed_count = stop_simulator('simulator' in pm2_processes, stop_wait(end))
+        if stopped:
+            bt.logging.info(f"{stopped} simulator process(es) stopped on their own")
         if killed_count > 0:
             bt.logging.info(f"Killed {killed_count} simulator process(es)")
             time.sleep(2.0)

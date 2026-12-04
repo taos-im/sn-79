@@ -3,13 +3,13 @@
 """The queued (interface or API) orders a validator drains, as totals for its gauges.
 
 After each drain the engine carries that drain's counts, queued_order_counts (MarketEngine._drain_external_orders):
-the orders drained, those without the service's receipt stamp (each goes in at delay 0, ahead of every miner), and the
-largest delay given. A report samples every minute or so while a drain runs every round, so the engines call
+the orders drained, those without a receipt stamp (each re-stamped at the back of the round), and the largest delay
+given. A report samples every minute or so while a drain runs every round, so the engines call
 tally() right after each drain and the counts are added up here: every count since the process started, the largest
 delay over the last WINDOW_S of drains and the latest drain's delay (each from drains that carried orders). A reading
 resets nothing: the validator prepares a report more often than it publishes metrics, so a figure reset by a report
 that was never published would be lost. An engine whose drains carry no counts has no totals and publishes no gauges,
-so a board reads 'not measured' rather than a zero."""
+so a reader sees 'not measured' rather than a zero."""
 
 import time
 from collections import deque

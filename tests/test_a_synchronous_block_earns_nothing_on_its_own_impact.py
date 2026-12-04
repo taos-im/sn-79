@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Rayleigh Research <to@rayleigh.re>
 # SPDX-License-Identifier: MIT
-"""A synchronous block is many uids of one coldkey taking on the same side within one state across the books: one
-process on many slots, with the capital to move a thin class in a second. The skill half marks a position to the
-later mid, so a block would earn the fall it makes. Under the block dials its members' block fills wait in a pending
-list for the impact window and join their marked inventory at the mark then: the move in between is not their alpha,
+"""A synchronous block is many uids of one coldkey taking on the same side within one state across the books. The
+skill half marks a position to the later mid; under the block dials its members' block fills wait in a pending list
+for the impact window and join their marked inventory at the mark then: the move in between is not their alpha,
 the fill's own charge at the mark still is, and everything after the window is marked as before. A single uid is
 never a block, the other side's fills are not deferred, the pending list travels in the saved state and the scoring
 service's INIT, and with the dial off nothing changes.
@@ -31,6 +30,26 @@ def test_a_block_is_many_uids_of_one_coldkey_on_one_side_in_one_state():
     assert debeta.block_uids_in(batches, CK.get, 0) == {} and debeta.block_uids_in(batches, None, 8) == {}
     buys = {0: [_t(300.0, 1.0, 0, 30, u) for u in range(8)]}
     assert set(debeta.block_uids_in(buys, CK.get, 8).values()) == {0}, "a buy block carries its side"
+
+
+def test_a_block_is_read_over_a_burst_window_when_one_is_set():
+    # two states three seconds apart, four uids of A selling in each: no block within one state at the eight-uid bar,
+    # one block over a ten-second window, its members the group's uids with fills in the state being read
+    s1 = {0: [_t(300.0, 1.0, 1, 30, u) for u in range(4)]}
+    s2 = {0: [_t(300.0, 1.0, 1, 30, u) for u in range(4, 8)]}
+    hist = {}
+    assert debeta.block_uids_in(s1, CK.get, 8, history=hist, now_ns=10 * NS, window_ns=10 * NS) == {}
+    block = debeta.block_uids_in(s2, CK.get, 8, history=hist, now_ns=13 * NS, window_ns=10 * NS)
+    assert set(block) == set(range(4, 8)) and set(block.values()) == {1}
+    hist = {}                                                                           # the window slides
+    debeta.block_uids_in(s1, CK.get, 8, history=hist, now_ns=10 * NS, window_ns=10 * NS)
+    assert debeta.block_uids_in(s2, CK.get, 8, history=hist, now_ns=21 * NS, window_ns=10 * NS) == {}
+    assert list(hist) == ["A|1"] and len(hist["A|1"]) == 1, "the history keeps the window's rows only"
+    hist = {}                                                                           # the notional bar, over the window
+    debeta.block_uids_in(s1, CK.get, 2, min_notional=2000.0, history=hist, now_ns=10 * NS, window_ns=10 * NS)
+    over = debeta.block_uids_in(s2, CK.get, 2, min_notional=2000.0, history=hist, now_ns=13 * NS, window_ns=10 * NS)
+    assert set(over) == set(range(4, 8))
+    assert debeta.block_uids_in(s2, CK.get, 8, history={}, now_ns=13 * NS, window_ns=0) == {}, "no window: one state"
 
 
 def _state():
@@ -86,12 +105,17 @@ def test_the_pending_list_travels_in_the_state_and_the_init():
     assert "debeta_pending_inv" in scoring_shadow._DEBETA_PLAIN, "the INIT ships it to the scoring service"
     src = open(persistence.__file__).read()
     assert 'validator_state.get("debeta_pending_inv")' in src
+    v.debeta_block_hist = {"A|1": [[13 * NS, [4, 5, 6, 7], 1200.0]]}                  # the burst window's rows too
+    assert persistence.build_debeta_state(v)["debeta_block_hist"] == {"A|1": [[13 * NS, [4, 5, 6, 7], 1200.0]]}
+    assert "debeta_block_hist" in scoring_shadow._DEBETA_PLAIN
+    assert 'validator_state.get("debeta_block_hist")' in src
 
 
 def test_the_dials_ship_on_at_the_confirmed_settings():
     from taos.im.config import debeta_defaults
     d = debeta_defaults()
     assert d["block_min_uids"] == 8 and d["block_min_notional"] == 1_000_000.0 and d["block_impact_window_s"] == 120.0
+    assert d["block_window_s"] == 10.0 and d["block_netting"] == "opening", "the window read and the opening-leg netting ship on"
 
 
 def test_the_taker_window_defers_every_takers_fill_and_the_dial_ships_off():
@@ -134,3 +158,46 @@ def test_the_release_follows_the_states_own_clock_not_the_sampling_step():
                                mark_mid=98.0, **kw)
     assert mtm[7].get(0, 0.0) > 0.0, "the move after the release is the block's"
     assert "clock_ns=timestamp" in inspect.getsource(trade.update_trade_volumes), "the validator passes its clock"
+
+
+def _round_trip(net_pending, buyback_is_block):
+    """A block member sells 10 at 100 (deferred 120 s), the mid falls to 99, and at 30 s the same uid buys 10 back at
+    99; the mid recovers to 100 by 150 s. Returns (mtm at 30 s, mtm at 150 s, the pending rows for the uid at 30 s,
+    the marked inventory at 30 s)."""
+    mtm, invsum, invn, inv, pf, pl = _state()
+    ms, pending = {}, {}
+    sell = dict(mark_state=ms, mark_mode="mid", fill_charge="none", block_uids={7: 1}, impact_window_ns=120 * NS,
+                pending=pending, net_pending=net_pending)
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(100.0, 10.0, 1, 3, 7)], ts=0, mark_mid=100.0, **sell)
+    buy = dict(sell, block_uids=({7: 0} if buyback_is_block else {}))
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(99.0, 10.0, 0, 3, 7)], ts=30 * NS, mark_mid=99.0, **buy)
+    rows_30 = [r for r in pending.get(0, []) if r[1] == 7]
+    mtm_30, inv_30 = mtm[7].get(0, 0.0), inv.get(0, {}).get(7, 0.0)
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(99.5, 1.0, 0, -1, -2)], ts=125 * NS, mark_mid=99.5, **buy)
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(100.0, 1.0, 0, -1, -2)], ts=150 * NS, mark_mid=100.0, **buy)
+    return mtm_30, mtm[7].get(0, 0.0), rows_30, inv_30
+
+
+def test_a_buy_back_cancels_the_pending_opening_fill_so_the_round_trip_is_removed_not_shifted():
+    for buyback_is_block in (False, True):
+        mtm_30, mtm_150, rows_30, inv_30 = _round_trip(net_pending=True, buyback_is_block=buyback_is_block)
+        assert rows_30 == [] and inv_30 == 0.0, "the buy-back nets the pending sell; nothing waits and nothing is marked"
+        assert mtm_30 == 0.0 and mtm_150 == 0.0, "the round trip earns nothing on the fall it made nor on the recovery"
+
+
+def test_without_netting_the_round_trip_is_only_shifted():
+    mtm_30, mtm_150, rows_30, inv_30 = _round_trip(net_pending=False, buyback_is_block=True)
+    assert len(rows_30) == 2, "under block_netting 'none' both legs wait"
+    assert mtm_150 != 0.0, "block_netting 'none' marks the two legs at their release moments and books the move between"
+
+
+def test_a_closing_fill_larger_than_the_pending_opening_opens_the_excess():
+    mtm, invsum, invn, inv, pf, pl = _state()
+    ms, pending = {}, {}
+    kw = dict(mark_state=ms, mark_mode="mid", fill_charge="none", impact_window_ns=120 * NS, pending=pending, net_pending=True)
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(100.0, 10.0, 1, 3, 7)], ts=0, mark_mid=100.0, block_uids={7: 1}, **kw)
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(99.0, 15.0, 0, 3, 7)], ts=30 * NS, mark_mid=99.0, block_uids={7: 0}, **kw)
+    rows = [r for r in pending.get(0, []) if r[1] == 7]
+    assert rows == [(150 * NS, 7, 5.0)], "10 of the 15 net the pending sell; the 5 that open wait their window"
+    debeta.accumulate_book_mtm(mtm, invsum, invn, inv, pf, pl, 0, [_t(99.0, 15.0, 0, 3, 7)], ts=31 * NS, mark_mid=99.0, block_uids={}, **kw)
+    assert inv[0][7] == 15.0 and [r for r in pending.get(0, []) if r[1] == 7] == [(150 * NS, 7, 5.0)], "a plain buy with nothing left to net opens at once"

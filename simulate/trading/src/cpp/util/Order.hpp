@@ -69,7 +69,15 @@ enum class OrderErrorCode : uint32_t
     EXCEEDING_MAX_ORDERS,
     DUAL_POSITION,
     MINIMUM_ORDER_SIZE_VIOLATION,
-    VOLUME_CAP_REACHED
+    VOLUME_CAP_REACHED,
+    // A crossing limit whose every opposite level lies beyond the price band: matching cannot start.
+    PRICE_BAND,
+    // A replace naming an order that is not resting, or not the sender's.
+    ORDER_NOT_FOUND,
+    // A replace whose replacement is on the other side from the order it replaces.
+    REPLACE_MISMATCH,
+    // A stop-loss or take-profit on the wrong side of its order's entry, which would fire at once.
+    SLTP_WRONG_SIDE
 };
 
 [[nodiscard]] constexpr std::string_view OrderErrorCode2StrView(OrderErrorCode ec) noexcept
@@ -329,6 +337,9 @@ struct OrderClientContext
     // would silently never fire anywhere.
     std::optional<uint64_t> instrSeq;
 
+    // An order re-entered under an earlier id: the self-trade guard treats the other side as resting whatever its id.
+    bool restore{};
+
     OrderClientContext() noexcept = default;
 
     OrderClientContext(
@@ -360,7 +371,7 @@ struct OrderClientContext
     // counterparty recorded on the fill change behaviour silently.
     MSGPACK_DEFINE_MAP(
         agentId, clientOrderId, delegate, currency,
-        closeReason, originatingOrderId, initiatorAgentId, instrSeq);
+        closeReason, originatingOrderId, initiatorAgentId, instrSeq, restore);
 };
 
 //-------------------------------------------------------------------------

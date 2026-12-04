@@ -52,7 +52,7 @@ struct pack<taosim::event::TradeEvent>
         msgpack::packer<Stream>& o, const taosim::event::TradeEvent& v) const
     {
         if constexpr (std::same_as<Stream, taosim::serialization::HumanReadableStream>) {
-            o.pack_map(14);
+            o.pack_map(19);
 
             o.pack("y");
             o.pack("t");
@@ -71,6 +71,9 @@ struct pack<taosim::event::TradeEvent>
 
             o.pack("p");
             o.pack(v.trade->m_price);
+
+            o.pack("qs");
+            o.pack(v.ctx.settlement.quoteSettled);
         
             o.pack("Ti");
             o.pack(v.trade->m_aggressingOrderID);
@@ -81,6 +84,12 @@ struct pack<taosim::event::TradeEvent>
             o.pack("Tf");
             o.pack(v.ctx.fees.taker);
 
+            o.pack("Tfb");
+            o.pack(v.ctx.settlement.takerFeeBase);
+
+            o.pack("Tfr");
+            o.pack(v.ctx.settlement.takerRefund);
+
             o.pack("Mi");
             o.pack(v.trade->m_restingOrderID);
 
@@ -89,6 +98,12 @@ struct pack<taosim::event::TradeEvent>
 
             o.pack("Mf");
             o.pack(v.ctx.fees.maker);
+
+            o.pack("Mfb");
+            o.pack(v.ctx.settlement.makerFeeBase);
+
+            o.pack("Mfr");
+            o.pack(v.ctx.settlement.makerRefund);
 
             o.pack("cr");
             o.pack(v.ctx.aggressingCloseReason);

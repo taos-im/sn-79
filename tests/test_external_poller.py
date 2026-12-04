@@ -102,8 +102,10 @@ def test_poll_loop_fills_buffer_and_ensure_is_idempotent():
         assert eng._external_poll_task is first
         await asyncio.sleep(0.05)
         drained = await _drain_after_stop(eng)
-        # both batches accumulated across polls; one drain hands them all off
-        assert {"o": 1, "delay": 0} in drained and {"o": 2, "delay": 0} in drained and {"o": 3, "delay": 0} in drained
+        # both batches accumulated across polls; one drain hands them all off; the stub's orders carry no receipt
+        # stamp, so the drain re-stamps them at the poller's fetch time (the back of the round, never 0)
+        assert sorted(o["o"] for o in drained) == [1, 2, 3] and all(o["delay"] >= 0 for o in drained)
+        assert all("receivedNs" not in o and "_fetchedNs" not in o for o in drained)
         assert eng.fetch_calls >= 2
 
     asyncio.run(go())

@@ -41,8 +41,9 @@ def test_reward_in_wait_is_opt_in_and_off_by_default(levers):
     assert mod.LEVERS == ROUND_TIME, "the four round-time levers stay as they were"
     assert not mod.enabled("reward_in_wait")
     assert mod.states() == {n: True for n in ROUND_TIME}
-    assert mod.opt_in_states() == {"offmain_build": False, "reward_in_wait": False}
-    assert set(mod.states() | mod.opt_in_states()) == set(ROUND_TIME) | {"offmain_build", "reward_in_wait"}, \
+    assert mod.opt_in_states() == {"offmain_build": False, "reward_in_wait": False, "push_deltas": False}
+    assert set(mod.states() | mod.opt_in_states()) == set(ROUND_TIME) | {"offmain_build", "reward_in_wait",
+                                                                          "push_deltas"}, \
         "the report publishes every lever, lever_reward_in_wait included"
 
 

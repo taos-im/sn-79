@@ -63,7 +63,8 @@ def test_the_trade_path_reads_the_mid_from_the_states_levels():
     assert trade.book_mid({"b": [{"p": 102.0, "q": 1}], "a": [{"p": 101.0, "q": 1}]}) is None, "a crossed stand-in is no mark"
     import inspect
     src = inspect.getsource(trade.update_trade_volumes)
-    assert "mark_mid=book_mid(book) if _mark_mode == 'mid' else None" in src
+    assert "mark_mid=mark_mid(self, book, bookId, _mark_floor_k) if _mark_mode == 'mid' else None" in src
+    assert "return book_mid(book)" in inspect.getsource(trade.mark_mid), "the floor off reads the raw mid"
 
 
 def test_the_dial_offers_mid():

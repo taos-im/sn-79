@@ -20,7 +20,7 @@ from taos.im.protocol import MarketSimulationStateUpdate
 from taos.im.protocol.config import RUN_BOOKKEEPING_FIELDS
 from taos.im.config import debeta_dial
 from taos.im.validator.block_stats import note_otr
-from taos.im.validator.debeta import (
+from taos.im.validator.debeta import (fills_applied, 
     _hadd1, _hadd2, accumulate_book_capture, accumulate_book_mtm, block_uids_in, accumulate_counterparties, et_book_batches,
     drop_uid_from_pending, flush_capture_state,
     prune_hist_2level, prune_hist_1level, shift_hist_2level, shift_hist_1level,
@@ -53,6 +53,12 @@ def _centered_window(self):
 ALT_MARK_STATE = ("debeta_mtm_alt", "debeta_invsum_alt", "debeta_inv_alt", "debeta_invn_alt", "debeta_pfirst_alt",
                   "debeta_plast_alt", "debeta_drift_alt", "debeta_mark_state_alt",
                   "debeta_mtm_alt_hist", "debeta_invsum_alt_hist", "debeta_invn_alt_hist", "debeta_drift_alt_hist")
+# The close-out mark's leg (scoring.debeta.mark_closeout): the paid mid's path on its own accumulators
+# plus each uid's liquidity adjustment, its inventory times the close-out price less the mid (book_closeout_price),
+# carried in debeta_adj_co and brought to its current value at every batch; published, never paid in 0.6.9.
+CO_MARK_STATE = ("debeta_mtm_co", "debeta_invsum_co", "debeta_inv_co", "debeta_adj_co", "debeta_invn_co", "debeta_pfirst_co",
+                 "debeta_plast_co", "debeta_drift_co", "debeta_mark_state_co",
+                 "debeta_mtm_co_hist", "debeta_invsum_co_hist", "debeta_invn_co_hist", "debeta_drift_co_hist")
 
 
 # The liquidity a maker provides (0.6.5, read before a making rule pays for it): maker-side notional of its fills by
@@ -474,7 +480,7 @@ def minimal_inventory(inventory_history):
 
 def legs_health(self):
     """For the validator gauges: whether the scoring service alone runs the per-entry legs, and how many simulated
-    seconds behind the clock its last run is (-1 before it has shipped one), so a board line can flag them stale."""
+    seconds behind the clock its last run is (-1 before it has shipped one), so a reader can see them go stale."""
     if not getattr(self, 'legs_elsewhere', False):
         return {"legs_in_service": 0, "legs_age_s": 0.0}
     ts = (getattr(self, 'service_legs', None) or {}).get('ts')
@@ -518,7 +524,59 @@ def init_alt_mark_state(self):
             setattr(self, _name, {})
 
 
-def accumulate_alt_mark(self, book_id, trades, book, mark_mode, mark_window, ts=None, fill_charge="none", charge_ref="mark"):
+def init_closeout_mark_state(self):
+    for _name in ("debeta_mtm_co", "debeta_invsum_co", "debeta_inv_co", "debeta_adj_co"):
+        if not hasattr(self, _name):
+            setattr(self, _name, defaultdict(lambda: defaultdict(float)))
+    for _name in ("debeta_invn_co", "debeta_pfirst_co", "debeta_plast_co", "debeta_drift_co", "debeta_mark_state_co",
+                  "debeta_mtm_co_hist", "debeta_invsum_co_hist", "debeta_invn_co_hist", "debeta_drift_co_hist"):
+        if not hasattr(self, _name):
+            setattr(self, _name, {})
+
+
+def accumulate_closeout_mark(self, book_id, trades, book, mark_floor_k, ts=None, fill_charge="none", charge_ref="mark",
+                             taker_fee_weight=0.0):
+    """One book's batch into the close-out mark's leg: the paid leg's accumulate_book_mtm on its own state under the
+    paid mid (the fill charge the paid leg's), then each uid's liquidity adjustment brought to its current value: its
+    inventory times the close-out price of that inventory against the book's levels less the mid, the change booked
+    as a mark move into the leg's mtm and its history. A flat position carries no adjustment, so the discount a
+    position took unwinds when it closes; a book without a mid or a side keeps the last adjustment."""
+    mid = mark_mid(self, book, book_id, mark_floor_k)
+    accumulate_book_mtm(
+        self.debeta_mtm_co, self.debeta_invsum_co, self.debeta_invn_co, self.debeta_inv_co,
+        self.debeta_pfirst_co, self.debeta_plast_co, book_id, trades,
+        mtm_hist=self.debeta_mtm_co_hist, invsum_hist=self.debeta_invsum_co_hist, invn_hist=self.debeta_invn_co_hist,
+        drift=self.debeta_drift_co, drift_hist=self.debeta_drift_co_hist, ts=ts,
+        mark_state=self.debeta_mark_state_co, mark_mode="mid", mark_window=0, mark_mid=mid, fill_charge=fill_charge,
+        charge_ref=charge_ref, taker_fee_weight=taker_fee_weight,
+    )
+    binv = self.debeta_inv_co.get(book_id) or {}
+    adj_all = self.debeta_adj_co
+    for uid in set(binv) | {u for u, books in adj_all.items() if book_id in books}:
+        iv = float(binv.get(uid, 0.0))
+        prev = float(adj_all[uid].get(book_id, 0.0)) if uid in adj_all else 0.0
+        if iv:
+            if mid is None:
+                continue
+            close = book_closeout_price(book, iv)
+            if close is None:
+                continue
+            adj = iv * (close - mid)
+        else:
+            adj = 0.0
+        inc = adj - prev
+        if inc:
+            self.debeta_mtm_co[uid][book_id] = self.debeta_mtm_co[uid].get(book_id, 0.0) + inc
+            if ts is not None:
+                _hadd2(self.debeta_mtm_co_hist, uid, book_id, ts, inc)
+        if adj:
+            adj_all[uid][book_id] = adj
+        elif uid in adj_all:
+            adj_all[uid].pop(book_id, None)
+
+
+def accumulate_alt_mark(self, book_id, trades, book, mark_mode, mark_window, ts=None, fill_charge="none",
+                        charge_ref="mark", mark_floor_k=0.0, taker_fee_weight=0.0):
     """One book's batch into the alternative mark's leg: the paid leg's accumulate_book_mtm on its own state, the
     fill charge the paid leg's, so the two marks differ in the mark alone."""
     accumulate_book_mtm(
@@ -527,7 +585,8 @@ def accumulate_alt_mark(self, book_id, trades, book, mark_mode, mark_window, ts=
         mtm_hist=self.debeta_mtm_alt_hist, invsum_hist=self.debeta_invsum_alt_hist, invn_hist=self.debeta_invn_alt_hist,
         drift=self.debeta_drift_alt, drift_hist=self.debeta_drift_alt_hist, ts=ts,
         mark_state=self.debeta_mark_state_alt, mark_mode=mark_mode, mark_window=mark_window,
-        mark_mid=book_mid(book) if mark_mode == 'mid' else None, fill_charge=fill_charge, charge_ref=charge_ref,
+        mark_mid=mark_mid(self, book, book_id, mark_floor_k) if mark_mode == 'mid' else None, fill_charge=fill_charge,
+        charge_ref=charge_ref, taker_fee_weight=taker_fee_weight,
     )
 
 
@@ -545,6 +604,68 @@ def book_mid(book):
     if ba <= bb:
         return None
     return 0.5 * (bb + ba)
+
+
+def book_mid_floored(book, k_size):
+    """The mid of the first bid level and the first ask level at which the side's cumulative size reaches k_size; a
+    side whose levels never reach it is taken at its deepest level.
+    None without both sides or when the floored levels cross. A k_size of 0 or less is the raw mid (book_mid)."""
+    if not k_size or k_size <= 0:
+        return book_mid(book)
+    bids = book.get('b') if isinstance(book, dict) else getattr(book, 'b', None)
+    asks = book.get('a') if isinstance(book, dict) else getattr(book, 'a', None)
+    if not bids or not asks:
+        return None
+
+    def field(level, name):
+        return float((level.get(name) if isinstance(level, dict) else getattr(level, name)) or 0.0)
+
+    def side(levels):
+        cum = 0.0
+        for level in levels:
+            cum += field(level, 'q')
+            if cum >= k_size - 1e-12:
+                return field(level, 'p')
+        return field(levels[-1], 'p')
+    fb, fa = side(bids), side(asks)
+    if fa <= fb:
+        return None
+    return 0.5 * (fb + fa)
+
+
+def book_closeout_price(book, qty):
+    """The price a position of `qty` (positive long, negative short) would close at against the book's published
+    levels: a long walked down the bids, a short up the asks, the volume-weighted price for its size; what the book
+    does not hold is taken at its deepest published level, so a position larger than the depth is marked down by its
+    own close-out. No position marks at the mid (book_mid); a side the book lacks marks nothing (None). A
+    liquidity-adjusted mark: a position valued at what the book's published levels would pay for it."""
+    if not qty:
+        return book_mid(book)
+    levels = (book.get('b') if qty > 0 else book.get('a')) if isinstance(book, dict) else \
+        (getattr(book, 'b', None) if qty > 0 else getattr(book, 'a', None))
+    if not levels:
+        return None
+
+    def field(level, name):
+        return float((level.get(name) if isinstance(level, dict) else getattr(level, name)) or 0.0)
+    size, left, cost = abs(float(qty)), abs(float(qty)), 0.0
+    for level in levels:
+        take = min(left, field(level, 'q'))
+        cost += take * field(level, 'p')
+        left -= take
+        if left <= 1e-12:
+            break
+    if left > 1e-12:
+        cost += left * field(levels[-1], 'p')
+    return cost / size
+
+
+def mark_mid(self, book, book_id, mark_floor_k):
+    """The mid the skill mark reads: the raw mid, or under scoring.debeta.mark_floor_k the mid floored at that many of
+    the book's minimum order sizes (a book whose minimum is unknown keeps its raw mid)."""
+    if not mark_floor_k or mark_floor_k <= 0:
+        return book_mid(book)
+    return book_mid_floored(book, float(mark_floor_k) * _min_order_size(self, book_id))
 
 
 def _min_order_size(self, book_id):
@@ -900,7 +1021,7 @@ def _process_uid_notices(self, uid_item, notices, timestamp, sampled_timestamp, 
                 book_volumes['total'][sampled_timestamp] += trade_value
                 volume_deltas[uid_item][book_id]['total'] += trade_value
 
-                if trade['Ma'] == trade['Ta']:
+                if trade['Ma'] == trade['Ta'] or bound_to_own_coldkey(self, uid_item, trade['Ta'] if is_maker else trade['Ma']):
                     book_volumes['self'][sampled_timestamp] += trade_value
                     volume_deltas[uid_item][book_id]['self'] += trade_value
                 elif is_maker:
@@ -967,6 +1088,29 @@ def _process_uid_notices(self, uid_item, notices, timestamp, sampled_timestamp, 
                 self.self_volume_sums[uid_item][book_id] = self.self_volume_sums[uid_item].get(book_id, 0.0) + deltas['self']
                 self.fee_sums[uid_item][book_id] = self.fee_sums[uid_item].get(book_id, 0.0) + deltas['fee']
     # Initialize zero P&L for timestamps with no trades
+
+def bound_to_own_coldkey(self, uid, other):
+    """Whether the fill's other side is a wallet bound to the uid's own coldkey: a bound trader id whose
+    coldkey, from the map the exchange rebuilds each round (trader_coldkeys), is the uid's in the metagraph's list
+    (uid_coldkeys). A miner's fills against its own bound wallet are its self volume, as fills between its own uids
+    are. False off the exchange, for a miner's uid on the other side, and
+    where either map is missing."""
+    try:
+        other = int(other)
+    except (TypeError, ValueError):
+        return False
+    from taos.im.validator.ranges import is_bound_trader
+    if not is_bound_trader(other):
+        return False
+    traders = getattr(self, 'trader_coldkeys', None) or {}
+    uids = getattr(self, 'uid_coldkeys', None) or []
+    ck = traders.get(other) or traders.get(str(other))
+    try:
+        own = uids[int(uid)] if 0 <= int(uid) < len(uids) else None
+    except (TypeError, ValueError):
+        return False
+    return bool(ck) and bool(own) and str(ck) == str(own)
+
 
 def _process_uid_trade_volumes(self, uid_item, books, accounts, notices, timestamp, sampled_timestamp, should_prune, volume_prune_threshold, volume_decimals, volume_deltas, realized_pnl_updates, roundtrip_volume_updates, uids_to_round, best=None, bands=None, mids=None, prof=None, legs_due=True, legs_weight=1):
     """Per-UID trade-volume / FIFO-PnL / inventory processing.
@@ -1123,6 +1267,32 @@ def _process_uid_trade_volumes(self, uid_item, books, accounts, notices, timesta
         _rec[uid_item][timestamp] = _q
 
 
+# A forward jump of this many states or more is a resume or downtime, not states missed in a running stream.
+SKIP_RUN_LIMIT = 60
+
+
+def note_state_order(self, timestamp) -> bool:
+    """Whether a simulation state is new to the accounting. The state accounted last, handed again, is not: it counts
+    in _states_repeated. A forward gap of fewer than SKIP_RUN_LIMIT states inside a run counts the states never seen in
+    _states_skipped; the first state, a run change (the clock falls) and a longer jump count nothing. Both counters
+    are published as gauges (history_clock_health): a validator answering one state behind
+    the engine is handed a state twice and never sees the next."""
+    last = getattr(self, '_last_accounted_ts', None)
+    repeated = getattr(self, '_states_repeated', 0)
+    skipped = getattr(self, '_states_skipped', 0)
+    if timestamp == last:
+        self._states_repeated, self._states_skipped = repeated + 1, skipped
+        return False
+    step = int(getattr(getattr(self, 'simulation', None), 'publish_interval', 0) or 0)
+    if last is not None and step > 0 and timestamp > last:
+        gap = (timestamp - last) // step
+        if 1 < gap < SKIP_RUN_LIMIT:
+            skipped += gap - 1
+    self._states_repeated, self._states_skipped = repeated, skipped
+    self._last_accounted_ts = timestamp
+    return True
+
+
 def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
     """
     Updates and maintains all trade volume tracking and position accounting structures.
@@ -1181,10 +1351,9 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
     # would count every fill again, and the scoring child, which drops a repeat of its INIT base, would then
     # disagree with main. The exchange dedupes by trade id and is left as it was.
     if getattr(getattr(self, 'engine', None), 'mode', 'simulation') != 'exchange':
-        if timestamp == getattr(self, '_last_accounted_ts', None):
+        if not note_state_order(self, timestamp):
             bt.logging.warning(f"State at ts={timestamp} repeats the last accounted state; its fills are counted once.")
             return
-        self._last_accounted_ts = timestamp
 
     volume_decimals = self.simulation.volumeDecimals
 
@@ -1193,10 +1362,12 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
     if not hasattr(self, '_last_prune_timestamp'):
         self._last_prune_timestamp = None
 
+    # The prune runs when the state clock crosses a minute: the same state for every process reading the stream
+    # (main and the scoring child, whatever moment each was anchored at), so a parity read between them never sees
+    # one side trimmed and the other not. A process's first state always prunes.
+    prune_interval = 60_000_000_000
     if self._last_prune_timestamp:
-        time_since_prune = timestamp - self._last_prune_timestamp
-        prune_interval = 60_000_000_000
-        should_prune = time_since_prune >= prune_interval
+        should_prune = timestamp // prune_interval > self._last_prune_timestamp // prune_interval
     else:
         should_prune = True
     if should_prune:
@@ -1220,6 +1391,8 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
             self.debeta_inv = defaultdict(lambda: defaultdict(float))  # STATE (carried, re-based at boundary)
         if not hasattr(self, 'debeta_pending_inv'):
             self.debeta_pending_inv = {}  # STATE {book: [(release_ts, uid, signed_qty)]}: block fills not yet marked
+        if not hasattr(self, 'debeta_block_hist'):
+            self.debeta_block_hist = {}  # STATE {"coldkey|side": [[clock_ns, [uids], notional]]}: the burst window's groups
         for _name in ('debeta_invn', 'debeta_pfirst', 'debeta_plast', 'debeta_drift'):
             if not hasattr(self, _name):
                 setattr(self, _name, {})  # invn/drift running (per book); pfirst/plast STATE
@@ -1238,7 +1411,9 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
         _debeta_cfg = getattr(self.config.scoring, 'debeta', None)
         _mark_mode = str(debeta_dial(_debeta_cfg, 'mark_mode'))
         _mark_window = int(debeta_dial(_debeta_cfg, 'mark_window'))
+        _mark_floor_k = float(debeta_dial(_debeta_cfg, 'mark_floor_k') or 0.0)
         _mark_alt = str(debeta_dial(_debeta_cfg, 'mark_mode_alt'))
+        _mark_closeout = str(debeta_dial(_debeta_cfg, 'mark_closeout'))
         # the fill charge: a taker fill pays its price against the mark at the fill, under both marks
         _fill_charge = str(debeta_dial(_debeta_cfg, 'fill_charge'))
         _charge_ref = str(debeta_dial(_debeta_cfg, 'charge_ref'))
@@ -1246,6 +1421,7 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
         _realized_ns = int(float(debeta_dial(_debeta_cfg, 'making_horizon_s')) * 1e9)
         # fee-aware making (0.6.4): the share of each maker fee netted from the maker's captured and realized spread
         _fee_w = float(debeta_dial(_debeta_cfg, 'making_fee_weight'))
+        _skill_fee_w = float(debeta_dial(_debeta_cfg, 'skill_fee_weight'))
         # capture mid votes (0.6.4): 1 lets only background-sided prints vote in a fill's capture mid
         _market_votes = bool(int(debeta_dial(_debeta_cfg, 'capture_market_votes')))
         _capture_w = _centered_window(self)
@@ -1281,6 +1457,7 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
     # the synchronous-block rule (0.6.9): the block is read over every book's fills of this state before the books
     # are accumulated, so a member's fills in every book defer together
     _block_uids = {}
+    _block_netting = str(debeta_dial(_debeta_cfg, 'block_netting') or 'none')
     _block_window_ns = 0
     if _debeta_on and int(debeta_dial(_debeta_cfg, 'block_min_uids') or 0) > 0:
         # the uid to coldkey list main sets at each metagraph sync and the INIT ships to the scoring service
@@ -1290,9 +1467,12 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
             for _b, _bk in books.items():
                 _raw = _et_batches.get(_b, []) if _debeta_exchange else [e for e in _bk.get('e', []) if e['y'] == 't']
                 _de_pre[_b] = [x for x in map(fee_complete_sides, _raw) if x is not None]
+            _burst_ns = int(float(debeta_dial(_debeta_cfg, 'block_window_s') or 0.0) * 1e9)
             _block_uids = block_uids_in(_de_pre, lambda u: _ck_list[u] if 0 <= u < len(_ck_list) else None,
                                         int(debeta_dial(_debeta_cfg, 'block_min_uids')),
-                                        float(debeta_dial(_debeta_cfg, 'block_min_notional') or 0.0))
+                                        float(debeta_dial(_debeta_cfg, 'block_min_notional') or 0.0),
+                                        history=self.debeta_block_hist if _burst_ns > 0 else None,
+                                        now_ns=timestamp, window_ns=_burst_ns)
             _block_window_ns = int(float(debeta_dial(_debeta_cfg, 'block_impact_window_s')) * 1e9)
     _taker_window_ns = int(float(debeta_dial(_debeta_cfg, 'taker_impact_window_s') or 0.0) * 1e9) if _debeta_on else 0
     _t = time.perf_counter()
@@ -1301,6 +1481,8 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
     # the conjunction's interval runs from the legs' last run, so presence and the farm are weighted by it
     _conj_dt = conjunction_interval(self, timestamp) if (_debeta_on and _legs_due) else 0.0
     self._conj_dt = _conj_dt
+    # the fills applied this state per uid and book, shipped with the parity vectors
+    self._fills_applied_last = {}
     for bookId, book in books.items():
         trades = [event for event in book.get('e', []) if event['y'] == 't']
         if _debeta_on:
@@ -1340,21 +1522,32 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
                     drift_hist=self.debeta_drift_hist, ts=sampled_timestamp,
                     mark_state=self.debeta_mark_state, mark_mode=_mark_mode,
                     mark_window=_mark_window,
-                    mark_mid=book_mid(book) if _mark_mode == 'mid' else None, fill_charge=_fill_charge,
+                    mark_mid=mark_mid(self, book, bookId, _mark_floor_k) if _mark_mode == 'mid' else None,
+                    fill_charge=_fill_charge,
                     charge_ref=_charge_ref,
                     block_uids=_block_uids, impact_window_ns=_block_window_ns, taker_window_ns=_taker_window_ns,
                     clock_ns=timestamp,
+                    net_pending=(_block_netting == 'opening'),
                     pending=(self.debeta_pending_inv if (_block_uids or _taker_window_ns or self.debeta_pending_inv)
                              else None),
                     heldn=self.debeta_heldn, heldinv=self.debeta_heldinv, helddrift=self.debeta_helddrift,
                     notional=self.debeta_notional, heldn_hist=self.debeta_heldn_hist,
                     heldinv_hist=self.debeta_heldinv_hist, helddrift_hist=self.debeta_helddrift_hist,
-                    notional_hist=self.debeta_notional_hist,
+                    notional_hist=self.debeta_notional_hist, taker_fee_weight=_skill_fee_w,
                 )
                 if _mark_alt not in ('none', _mark_mode):
                     accumulate_alt_mark(self, bookId, de_trades, book, _mark_alt, _mark_window, ts=sampled_timestamp,
-                                        fill_charge=_fill_charge, charge_ref=_charge_ref)
+                                        fill_charge=_fill_charge, charge_ref=_charge_ref, mark_floor_k=_mark_floor_k,
+                                          taker_fee_weight=_skill_fee_w)
+                if _mark_closeout != 'off':
+                    if not hasattr(self, 'debeta_mtm_co'):
+                        init_closeout_mark_state(self)
+                    accumulate_closeout_mark(self, bookId, de_trades, book, _mark_floor_k, ts=sampled_timestamp,
+                                             fill_charge=_fill_charge, charge_ref=_charge_ref,
+                                             taker_fee_weight=_skill_fee_w)
                 accumulate_maker_notional(self, bookId, de_trades, ts=sampled_timestamp)
+                for _u, _e in fills_applied(de_trades).items():
+                    self._fills_applied_last.setdefault(_u, {})[bookId] = _e
                 accumulate_counterparty_rows(self, bookId, de_trades, ts=sampled_timestamp)  # P11, pooled and per class
         if trades:
             if bookId not in self.recent_trades:
@@ -1430,6 +1623,11 @@ def update_trade_volumes(self: Validator, state: MarketSimulationStateUpdate):
             prune_hist_2level(self.debeta_invsum_alt_hist, self.debeta_invsum_alt, _debeta_prune_threshold)
             prune_hist_1level(self.debeta_invn_alt_hist, self.debeta_invn_alt, _debeta_prune_threshold)
             prune_hist_1level(self.debeta_drift_alt_hist, self.debeta_drift_alt, _debeta_prune_threshold)
+        if hasattr(self, 'debeta_mtm_co_hist'):
+            prune_hist_2level(self.debeta_mtm_co_hist, self.debeta_mtm_co, _debeta_prune_threshold)
+            prune_hist_2level(self.debeta_invsum_co_hist, self.debeta_invsum_co, _debeta_prune_threshold)
+            prune_hist_1level(self.debeta_invn_co_hist, self.debeta_invn_co, _debeta_prune_threshold)
+            prune_hist_1level(self.debeta_drift_co_hist, self.debeta_drift_co, _debeta_prune_threshold)
         if hasattr(self, 'debeta_at_best_hist'):
             prune_hist_2level(self.debeta_maker_buy_notional_hist, self.debeta_maker_buy_notional, _debeta_prune_threshold)
             prune_hist_2level(self.debeta_maker_sell_notional_hist, self.debeta_maker_sell_notional, _debeta_prune_threshold)
@@ -1715,6 +1913,7 @@ _TWO_LEVEL_HISTS = (
     ("debeta_heldn_hist", "debeta_heldn"), ("debeta_heldinv_hist", "debeta_heldinv"),
     ("debeta_helddrift_hist", "debeta_helddrift"), ("debeta_notional_hist", "debeta_notional"),
     ("debeta_mtm_alt_hist", "debeta_mtm_alt"), ("debeta_invsum_alt_hist", "debeta_invsum_alt"),
+    ("debeta_mtm_co_hist", "debeta_mtm_co"), ("debeta_invsum_co_hist", "debeta_invsum_co"),
     ("debeta_maker_buy_notional_hist", "debeta_maker_buy_notional"),
     ("debeta_maker_sell_notional_hist", "debeta_maker_sell_notional"),
     ("debeta_at_best_hist", "debeta_at_best"), ("debeta_best_size_hist", "debeta_best_size"),
@@ -1722,6 +1921,7 @@ _TWO_LEVEL_HISTS = (
 )
 _ONE_LEVEL_HISTS = (
     ("debeta_invn_hist", "debeta_invn"), ("debeta_drift_hist", "debeta_drift"),
+    ("debeta_invn_co_hist", "debeta_invn_co"), ("debeta_drift_co_hist", "debeta_drift_co"),
     ("debeta_msg_hist", "debeta_msgs"), ("debeta_fill_hist", "debeta_fills"),
     ("debeta_dusttake_hist", "debeta_dusttakes"), ("debeta_dustmake_hist", "debeta_dustmakes"),
     ("debeta_invn_alt_hist", "debeta_invn_alt"), ("debeta_drift_alt_hist", "debeta_drift_alt"),
@@ -1785,6 +1985,7 @@ def strip_books_at_boundary(self, reset_books, reset_classes, log=None):
     # per-book marks and inventories the shift resets anyway
     for name in ('debeta_capture_mid', 'debeta_pfirst', 'debeta_plast', 'debeta_mark_state',
                  'debeta_pfirst_alt', 'debeta_plast_alt', 'debeta_mark_state_alt', 'debeta_inv', 'debeta_inv_alt',
+                 'debeta_pfirst_co', 'debeta_plast_co', 'debeta_mark_state_co', 'debeta_inv_co', 'debeta_adj_co',
                  'debeta_conj_ref', 'debeta_conj_samples'):
         d = getattr(self, name, None)
         if not isinstance(d, dict):
@@ -1793,7 +1994,7 @@ def strip_books_at_boundary(self, reset_books, reset_classes, log=None):
             book = key[1] if isinstance(key, tuple) and len(key) == 2 else key
             if isinstance(book, int) and book in reset_books:
                 del d[key]
-            elif isinstance(d[key], dict) and name in ('debeta_inv', 'debeta_inv_alt'):
+            elif isinstance(d[key], dict) and name in ('debeta_inv', 'debeta_inv_alt', 'debeta_inv_co', 'debeta_adj_co'):
                 for b in reset_books:
                     d[key].pop(b, None)
     cpc_hist, cpc = getattr(self, 'debeta_cpc_hist', None), getattr(self, 'debeta_cpc', None)
@@ -2058,6 +2259,11 @@ def shift_simulation_histories(
             shift_hist_2level(self.debeta_invsum_alt_hist, self.debeta_invsum_alt, old_ts, new_ts, new_threshold)
             shift_hist_1level(self.debeta_invn_alt_hist, self.debeta_invn_alt, old_ts, new_ts, new_threshold)
             shift_hist_1level(self.debeta_drift_alt_hist, self.debeta_drift_alt, old_ts, new_ts, new_threshold)
+        if hasattr(self, 'debeta_mtm_co_hist'):
+            shift_hist_2level(self.debeta_mtm_co_hist, self.debeta_mtm_co, old_ts, new_ts, new_threshold)
+            shift_hist_2level(self.debeta_invsum_co_hist, self.debeta_invsum_co, old_ts, new_ts, new_threshold)
+            shift_hist_1level(self.debeta_invn_co_hist, self.debeta_invn_co, old_ts, new_ts, new_threshold)
+            shift_hist_1level(self.debeta_drift_co_hist, self.debeta_drift_co, old_ts, new_ts, new_threshold)
         if hasattr(self, 'debeta_at_best_hist'):
             shift_hist_2level(self.debeta_maker_buy_notional_hist, self.debeta_maker_buy_notional, old_ts, new_ts, new_threshold)
             shift_hist_2level(self.debeta_maker_sell_notional_hist, self.debeta_maker_sell_notional, old_ts, new_ts, new_threshold)
@@ -2077,6 +2283,7 @@ def shift_simulation_histories(
         # STATE re-base: fresh flat market, fresh price reference (new sim starts everyone flat).
         self.debeta_inv = defaultdict(lambda: defaultdict(float))
         self.debeta_pending_inv = {}
+        self.debeta_block_hist = {}
         self.debeta_pfirst = {}
         self.debeta_plast = {}
         self.debeta_mark_state = {}
@@ -2084,6 +2291,11 @@ def shift_simulation_histories(
         self.debeta_pfirst_alt = {}
         self.debeta_plast_alt = {}
         self.debeta_mark_state_alt = {}
+        self.debeta_inv_co = defaultdict(lambda: defaultdict(float))
+        self.debeta_adj_co = defaultdict(lambda: defaultdict(float))
+        self.debeta_pfirst_co = {}
+        self.debeta_plast_co = {}
+        self.debeta_mark_state_co = {}
 
     _log("Clearing open positions...")
     self.open_positions = defaultdict(lambda: defaultdict(lambda: {
@@ -2283,6 +2495,11 @@ def rebase_entries_beyond_clock(self, now: int, *, lookback: int, log=None, inve
             self.debeta_pfirst_alt = {}
             self.debeta_plast_alt = {}
             self.debeta_mark_state_alt = {}
+            self.debeta_inv_co = defaultdict(lambda: defaultdict(float))
+            self.debeta_adj_co = defaultdict(lambda: defaultdict(float))
+            self.debeta_pfirst_co = {}
+            self.debeta_plast_co = {}
+            self.debeta_mark_state_co = {}
             inv_note = "; fill-stream inventory, last print and mark state reset as the run change would have (no correction supplied)"
     if log:
         log(f"HISTORIES AHEAD OF THE CLOCK: {moved} entries stamped up to {old_end} moved onto the clock at {now} "
@@ -2309,7 +2526,8 @@ def history_clock_health(self) -> dict:
     ahead of the clock (0 when clean; every book's history carries the same stamps, so the per-book inventory
     history is the sentinel), and the counters of the two repairs. A resume to an engine checkpoint is counted
     apart: reloaded from the validator's snapshot there, or re-opened without one (the replayed stretch then counts
-    twice in every window and the positions held at the checkpoint are reset)."""
+    twice in every window and the positions held at the checkpoint are reset). The last two count the states handed
+    twice and the states never seen (note_state_order)."""
     now = int(getattr(self, "simulation_timestamp", 0) or 0)
     ahead = 0
     for tsd in (getattr(self, "debeta_invn_hist", None) or {}).values():
@@ -2323,6 +2541,8 @@ def history_clock_health(self) -> dict:
         "histories_rebased_at_load": int(getattr(self, "_histories_rebased_at_load", 0) or 0),
         "resumes_restored": int(getattr(self, "_resumes_restored", 0) or 0),
         "resumes_unrestored": int(getattr(self, "_resumes_unrestored", 0) or 0),
+        "states_repeated": int(getattr(self, "_states_repeated", 0) or 0),
+        "states_skipped": int(getattr(self, "_states_skipped", 0) or 0),
     }
 
 
@@ -2386,6 +2606,10 @@ def reset_agent_histories(self, uid: int, book_ids: list) -> None:
                   'debeta_dusttake_hist', 'debeta_dustmake_hist', 'debeta_dusttakes', 'debeta_dustmakes'):
         if isinstance(getattr(self, _name, None), dict):
             getattr(self, _name).pop(uid, None)
+    # the skill persistence history (scoring.debeta.skill_persist_windows): a new occupant starts with none
+    for _hist in (getattr(self, '_debeta_rule_history', None) or {}).values():
+        if isinstance(_hist, dict):
+            _hist.pop(uid, None)
     self.trade_volumes[uid] = {
         bookId: {'total': {}, 'maker': {}, 'taker': {}, 'self': {}}
         for bookId in book_ids
@@ -2408,9 +2632,10 @@ def reset_agent_histories(self, uid: int, book_ids: list) -> None:
                'debeta_capbuy_hist', 'debeta_capsell_hist', 'debeta_realbuy_hist', 'debeta_realsell_hist', 'debeta_mtm_hist', 'debeta_invsum_hist',
                'debeta_heldn_hist', 'debeta_heldinv_hist', 'debeta_helddrift_hist', 'debeta_notional_hist',
                'debeta_mtm_alt', 'debeta_invsum_alt', 'debeta_mtm_alt_hist', 'debeta_invsum_alt_hist',
+               'debeta_mtm_co', 'debeta_invsum_co', 'debeta_mtm_co_hist', 'debeta_invsum_co_hist', 'debeta_adj_co',
                'debeta_maker_buy_notional', 'debeta_maker_sell_notional', 'debeta_at_best', 'debeta_best_size',
                'debeta_maker_buy_notional_hist', 'debeta_maker_sell_notional_hist', 'debeta_at_best_hist', 'debeta_best_size_hist',
-               'debeta_conj', 'debeta_conj_hist'):
+               'debeta_conj', 'debeta_conj_hist', '_fills_applied_last'):
         _d = getattr(self, _n, None)
         if _d is not None:
             _d.pop(uid, None)
@@ -2421,7 +2646,7 @@ def reset_agent_histories(self, uid: int, book_ids: list) -> None:
             for _leg in (_legs or {}).values():
                 if isinstance(_leg, dict):
                     _leg.pop(uid, None)
-    for _inv in (getattr(self, 'debeta_inv', None), getattr(self, 'debeta_inv_alt', None)):
+    for _inv in (getattr(self, 'debeta_inv', None), getattr(self, 'debeta_inv_alt', None), getattr(self, 'debeta_inv_co', None)):
         if _inv is not None:
             for _b in list(_inv.keys()):
                 _inv[_b].pop(uid, None)

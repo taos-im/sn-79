@@ -1,11 +1,12 @@
 <!--
-  THE PUBLISHED DEFAULT LAYOUT from 0.6.8, four classes: four realizations each of simulation_0 (books 0-63),
-  simulation_1 (64-127), simulation_2 (128-191) and simulation_3 (192-255), sixteen books each, 256 in all; the layout
-  run_validator.sh runs by default. simulation_2.xml and simulation_3.xml are on the finest price grid, so they come
-  last. Book ids run consecutively across the realizations and the coarsest grid comes first, as every layout must.
-  When a validator moves from the 0.6.7 layout (multiasset_simulation_0_128_64_64.xml) to this one, simulation_0
-  keeps its first 64 books (0-63) and its old 64-127 end, simulation_1's records move from 128-191 to 64-127,
-  simulation_2's from 192-255 to 128-191, and simulation_3 starts empty on 192-255.
+  THE PUBLISHED DEFAULT LAYOUT from 0.6.9, four classes of 96 books: six realizations each of simulation_0 (books
+  0-95), simulation_1 (96-191), simulation_2 (192-287) and simulation_3 (288-383), sixteen books each, 384 in all; the
+  layout run_validator.sh runs by default. simulation_2.xml and simulation_3.xml are on the finest price grid, so they
+  come last. Book ids run consecutively across the realizations and the coarsest grid comes first, as every layout must.
+  When a validator moves from 0.6.8's layout (four realizations each, 64 books a class) to this one, simulation_2 grows
+  in place: it keeps its first 64 books' records in order (its ids shift with the classes before it) and its added 32
+  books start empty. simulation_0, simulation_1 and simulation_3 change market, because 0.6.9 lowers their fee caps,
+  so they start fresh on the new layout with their standing carried over the first lookback.
 -->
 <MultiAssetSimulation
     traceTime="1"
@@ -24,9 +25,9 @@
     ckptNumWorkers="4"
     ckptMeasureWallClockTime="1">
 
-    <Background name="simulation_0" path="simulation_0.xml" instanceCount="4"/>
-    <Background name="simulation_1" path="simulation_1.xml" instanceCount="4"/>
-    <Background name="simulation_2" path="simulation_2.xml" instanceCount="4"/>
-    <Background name="simulation_3" path="simulation_3.xml" instanceCount="4"/>
+    <Background name="simulation_0" path="simulation_0.xml" instanceCount="6"/>
+    <Background name="simulation_1" path="simulation_1.xml" instanceCount="6"/>
+    <Background name="simulation_2" path="simulation_2.xml" instanceCount="6"/>
+    <Background name="simulation_3" path="simulation_3.xml" instanceCount="6"/>
 
 </MultiAssetSimulation>

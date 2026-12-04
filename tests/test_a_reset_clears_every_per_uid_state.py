@@ -40,8 +40,11 @@ CLEARED = {
     "open_positions", "inventory_history", "inventory_quote", "initial_balances", "recent_miner_trades",
     "kappa_values", "kappa_cache", "activity_factors", "pnl_factors",
     "capture_buy_sums", "capture_sell_sums", "realized_buy_sums", "realized_sell_sums", "debeta_mtm", "debeta_invsum", "debeta_heldn", "debeta_heldinv",
+    "_fills_applied_last",   # the last state's fills each uid applied, per book, read by the parity report
     # the alternative mark's per-uid leg (0.6.5)
     "debeta_mtm_alt", "debeta_invsum_alt", "debeta_mtm_alt_hist", "debeta_invsum_alt_hist",
+    # the close-out mark's per-uid leg
+    "debeta_mtm_co", "debeta_invsum_co", "debeta_mtm_co_hist", "debeta_invsum_co_hist", "debeta_adj_co",
     # the liquidity a maker provides (0.6.5)
     "debeta_maker_buy_notional", "debeta_maker_sell_notional", "debeta_at_best", "debeta_best_size",
     "debeta_maker_buy_notional_hist", "debeta_maker_sell_notional_hist", "debeta_at_best_hist", "debeta_best_size_hist",
@@ -59,9 +62,14 @@ CLEARED = {
     "miner_presence", "_trading_score_ema_pre",
 }
 # book-first per-uid state ({book: {uid: ...}})
-CLEARED_BOOK_FIRST = {"debeta_inv", "debeta_inv_alt"}
+CLEARED_BOOK_FIRST = {"debeta_inv", "debeta_inv_alt", "debeta_inv_co"}
 # class-first per-uid state ({asset class: {maker uid: {taker uid: ...}}}): the counterparty rows kept per class
 CLEARED_CLASS_FIRST = {"debeta_cpc", "debeta_cpc_hist"}
+# rows under each book carrying the uid at index 1: a block's fills waiting out the impact window (0.6.8.1)
+CLEARED_ROWS_BY_UID = {"debeta_pending_inv"}
+# keyed first by a class (or 'flat'), then by uid, with no counterparty inside ({key: {uid: {window: alpha}}}): the
+# skill persistence history of scoring.debeta.skill_persist_windows
+CLEARED_KEY_FIRST = {"_debeta_rule_history"}
 # rows under each book carrying the uid at index 1: a block's fills waiting out the impact window (0.6.8.1)
 CLEARED_ROWS_BY_UID = {"debeta_pending_inv"}
 EXEMPT = {
@@ -104,6 +112,8 @@ EXEMPT = {
     "_debeta_carry": "per-round output (a carried class's w, carried and paid shares, published while its run-boundary handover runs)",
     "_debeta_class_map_cache": "layout cache (book to asset class), keyed by the simulation object, not by uid",
     "accounting_profile": "per-state output (the state's accounting time and counts, only logged)",
+    "_admission_drops_round": "per-round output (the round's admission drops, taken when they are told to their owners)",
+    "last_state": "the last state received, validator-wide (the save cadence reads its clock)",
     "legs_clock": "the per-entry legs' cadence (the last run's time and the states since), one for all uids",
     "legs_elsewhere": "main's flag: the scoring service alone runs the per-entry legs",
     "service_legs": "the service's last shipped inventory view and legs time, published only, one for all uids",
@@ -117,13 +127,20 @@ EXEMPT = {
     "debeta_invn_alt": "book-keyed", "debeta_invn_alt_hist": "book-keyed", "debeta_drift_alt": "book-keyed",
     "debeta_drift_alt_hist": "book-keyed", "debeta_pfirst_alt": "book-keyed", "debeta_plast_alt": "book-keyed",
     "debeta_mark_state_alt": "book-keyed",
+    "debeta_invn_co": "book-keyed", "debeta_invn_co_hist": "book-keyed", "debeta_drift_co": "book-keyed",
+    "debeta_drift_co_hist": "book-keyed", "debeta_pfirst_co": "book-keyed", "debeta_plast_co": "book-keyed",
+    "debeta_mark_state_co": "book-keyed",
     "_debeta_seen_tids": "trade-id ledger", "_volume_seen_tids": "trade-id ledger",
     "uid_coldkeys": "the metagraph's coldkey per uid (the block rule's read), rewritten whole at every sync, not a uid's scoring state",
+    "trader_coldkeys": "the bound wallets' coldkey per trader id (the exchange's volume split), rewritten whole at each round start, not a uid's scoring state",
+    "debeta_block_hist": "the window read's rows per coldkey and side, pruned by the window, not a uid's scoring state",
     "fee_sums": "not read by the pay path's scoring", "recent_trades": "book-keyed trade tape",
     "_gentrx": "object; its _scores are cleared by handle_deregistration",
     # runtime handles and flags of the query service, the reporter and load bookkeeping
     "capture_fee_check": "counter (the per-state fee check, validator-wide)", "_histories_rebased_at_load": "load counter", "_last_prune_timestamp": "clock", "_run_changes_recovered": "counter",
     "_last_accounted_ts": "clock", "_resumes_restored": "counter", "_resumes_unrestored": "counter",
+    "_states_repeated": "counter (the state stream, validator-wide)",
+    "_states_skipped": "counter (the state stream, validator-wide)",
     "_pending_reward_tasks": "task queue", "_start_query_service": "method", "dendrite": "network handle",
     "get_extended_metagraph": "method", "hotkeys": "chain view", "miner_net_lock": "lock",
     "pagerduty_alert": "method", "query_ipc_executor": "executor", "query_notify_read": "IPC handle",
@@ -187,6 +204,8 @@ def _has(name, o, uid):
         return any(isinstance(x, dict) and uid in x and _has_sentinel(x[uid]) for x in o.values())
     if name in CLEARED_CLASS_FIRST:
         return any(_has("debeta_cp", x, uid) for x in o.values() if isinstance(x, dict))
+    if name in CLEARED_KEY_FIRST:
+        return any(isinstance(x, dict) and uid in x and _has_sentinel(x[uid]) for x in o.values())
     if uid in o and _has_sentinel(o[uid]):
         return True
     if name in COUNTERPARTY:
@@ -214,6 +233,8 @@ def _validator():
         setattr(v, n, _class_first())
     for n in CLEARED_ROWS_BY_UID:
         setattr(v, n, _rows_by_uid())
+    for n in CLEARED_KEY_FIRST:
+        setattr(v, n, {"flat": _filled(), "class:simulation_0": _filled()})
     v._debeta_pool_ema = {"term": _filled(), "share": _filled()}
     v.miner_presence = {GONE: collections.deque([S, S]), KEPT: collections.deque([S, S])}
     v._trading_score_ema_pre = (dict(_filled()), dict(_filled()), None)
@@ -223,7 +244,7 @@ def _validator():
 
 
 def test_every_attribute_the_pay_path_touches_is_classified():
-    unclassified = sorted(_discovered() - CLEARED - CLEARED_BOOK_FIRST - CLEARED_CLASS_FIRST - CLEARED_ROWS_BY_UID - set(EXEMPT))
+    unclassified = sorted(_discovered() - CLEARED - CLEARED_BOOK_FIRST - CLEARED_CLASS_FIRST - CLEARED_ROWS_BY_UID - CLEARED_KEY_FIRST - set(EXEMPT))
     unclassified = [n for n in unclassified if not n.startswith("__") and n not in {"prometheus", "logger"}]
     assert not unclassified, (
         f"pay-path attributes with no reset classification: {unclassified}. Add each to CLEARED (a reset must "
@@ -234,7 +255,7 @@ def test_the_reset_path_leaves_nothing_of_the_departed_uid():
     v = _validator()
     vmod.Validator.handle_deregistration(v, GONE)
     trade.reset_agent_histories(v, GONE, BOOKS)
-    survived = sorted(n for n in CLEARED | CLEARED_BOOK_FIRST | CLEARED_CLASS_FIRST | CLEARED_ROWS_BY_UID if _has(n, getattr(v, n), GONE))
+    survived = sorted(n for n in CLEARED | CLEARED_BOOK_FIRST | CLEARED_CLASS_FIRST | CLEARED_ROWS_BY_UID | CLEARED_KEY_FIRST if _has(n, getattr(v, n), GONE))
     assert not survived, f"the departed uid survives a reset in: {survived}"
 
 
@@ -242,5 +263,5 @@ def test_the_reset_leaves_other_uids_alone():
     v = _validator()
     vmod.Validator.handle_deregistration(v, GONE)
     trade.reset_agent_histories(v, GONE, BOOKS)
-    lost = sorted(n for n in CLEARED | CLEARED_BOOK_FIRST | CLEARED_CLASS_FIRST | CLEARED_ROWS_BY_UID if not _has(n, getattr(v, n), KEPT))
+    lost = sorted(n for n in CLEARED | CLEARED_BOOK_FIRST | CLEARED_CLASS_FIRST | CLEARED_ROWS_BY_UID | CLEARED_KEY_FIRST if not _has(n, getattr(v, n), KEPT))
     assert not lost, f"a reset of one uid cleared another uid's state in: {lost}"

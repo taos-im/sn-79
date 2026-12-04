@@ -89,6 +89,10 @@ struct convert<taosim::matching::ClearingManager>
             else if (key == "feePolicy") {
                 val.convert(*v.feePolicy());
             }
+            // Absent from a checkpoint written before the fee account existed, which then starts at zero.
+            else if (key == "feeAccount") {
+                v.feeAccount().holdings() = val.as<std::map<BookId, taosim::matching::FeeHoldings>>();
+            }
         }
 
         return o;
@@ -102,7 +106,7 @@ struct pack<taosim::matching::ClearingManager>
     msgpack::packer<Stream>& operator()(
         msgpack::packer<Stream>& o, const taosim::matching::ClearingManager& v) const
     {
-        o.pack_map(3);
+        o.pack_map(4);
 
         o.pack("marginBuys");
         o.pack(v.marginBuys());
@@ -112,6 +116,9 @@ struct pack<taosim::matching::ClearingManager>
 
         o.pack("feePolicy");
         o.pack(*v.feePolicy());
+
+        o.pack("feeAccount");
+        o.pack(v.feeAccount().holdings());
 
         return o;
     }

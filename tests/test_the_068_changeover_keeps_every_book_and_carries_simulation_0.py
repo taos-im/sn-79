@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Rayleigh Research <to@rayleigh.re>
 # SPDX-License-Identifier: MIT
 """The layout half of the 0.6.7 to 0.6.8 changeover, read from the tree's own layout files through the validator's
-functions: the kept 128/64/64 layout (multiasset_simulation_0_128_64_64.xml) against the published four classes of 64,
+functions: the kept 128/64/64 layout (multiasset_simulation_0_128_64_64.xml) against 0.6.8's four classes of 64
+(multiasset_simulation_0_64x4.xml, 0.6.8's published default),
 both naming the live class files, so the two sides differ in their books alone and what is read is the shrink and the
 id moves, with every market the same. Every existing book carries over and only the genuinely new books start
 blank. simulation_0 keeps books 0 to 63 with their records and carries the standing it earned
@@ -20,7 +21,7 @@ import taos.im.validator.trade as trade
 from taos.im.protocol.config import MultiAssetSimulationConfig
 
 CONFIGS = Path(__file__).resolve().parents[1] / "simulate" / "trading" / "run" / "config"
-OLD, NEW = "multiasset_simulation_0_128_64_64.xml", "multiasset_simulation_0.xml"
+OLD, NEW = "multiasset_simulation_0_128_64_64.xml", "multiasset_simulation_0_64x4.xml"
 NAMES = ["simulation_0", "simulation_1", "simulation_2", "simulation_3"]
 pytestmark = pytest.mark.skipif(
     not all((CONFIGS / n).exists() for n in (OLD, NEW, *(f"{c}.xml" for c in NAMES))),

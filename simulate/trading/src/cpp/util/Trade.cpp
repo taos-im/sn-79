@@ -80,6 +80,48 @@ Trade::Ptr Trade::fromJson(const rapidjson::Value& json)
 
 //-------------------------------------------------------------------------
 
+namespace
+{
+
+void addDecimal(rapidjson::Document& json, const char* key, taosim::decimal_t value)
+{
+    json.AddMember(
+        rapidjson::StringRef(key),
+        rapidjson::Value{taosim::util::decimal2double(value)},
+        json.GetAllocator());
+}
+
+void serializeSettlement(rapidjson::Document& json, const taosim::matching::Settlement& settlement)
+{
+    taosim::json::serializeHelper(json, "settlement", [&](rapidjson::Document& json) {
+        json.SetObject();
+        addDecimal(json, "makerFeeBase", settlement.makerFeeBase);
+        addDecimal(json, "makerRefund", settlement.makerRefund);
+        addDecimal(json, "takerFeeBase", settlement.takerFeeBase);
+        addDecimal(json, "takerRefund", settlement.takerRefund);
+        addDecimal(json, "quoteSettled", settlement.quoteSettled);
+    });
+}
+
+// Absent on records written before the settlement legs existed.
+[[nodiscard]] taosim::matching::Settlement settlementFromJson(const rapidjson::Value& json)
+{
+    if (!json.HasMember("settlement")) {
+        return {};
+    }
+    const auto& settlement = json["settlement"];
+    return {
+        .makerFeeBase = taosim::json::getDecimal(settlement["makerFeeBase"]),
+        .makerRefund = taosim::json::getDecimal(settlement["makerRefund"]),
+        .takerFeeBase = taosim::json::getDecimal(settlement["takerFeeBase"]),
+        .takerRefund = taosim::json::getDecimal(settlement["takerRefund"]),
+        .quoteSettled = taosim::json::getDecimal(settlement["quoteSettled"])};
+}
+
+}  // namespace
+
+//-------------------------------------------------------------------------
+
 void TradeContext::jsonSerialize(rapidjson::Document& json, const std::string& key) const
 {
     auto serialize = [this](rapidjson::Document& json) {
@@ -99,6 +141,7 @@ void TradeContext::jsonSerialize(rapidjson::Document& json, const std::string& k
                 json.AddMember(
                     "taker", rapidjson::Value{taosim::util::decimal2double(fees.taker)}, allocator);
             });
+        serializeSettlement(json, settlement);
     };
     taosim::json::serializeHelper(json, key, serialize);
 }
@@ -113,7 +156,8 @@ TradeContext TradeContext::fromJson(const rapidjson::Value& json)
         json["bookId"].GetUint(),
         taosim::matching::Fees{
             .maker = taosim::json::getDecimal(json["fees"]["maker"]),
-            .taker = taosim::json::getDecimal(json["fees"]["taker"])});
+            .taker = taosim::json::getDecimal(json["fees"]["taker"])},
+        settlementFromJson(json));
 }
 
 //-------------------------------------------------------------------------
@@ -131,12 +175,14 @@ void TradeLogContext::L3Serialize(rapidjson::Document& json, const std::string& 
             "fs",
             [this](rapidjson::Document& json) {
                 json.SetObject();
-                auto& allocator = json.GetAllocator();
-                json.AddMember(
-                    "mk", rapidjson::Value{taosim::util::decimal2double(fees.maker)}, allocator);
-                json.AddMember(
-                    "tk", rapidjson::Value{taosim::util::decimal2double(fees.taker)}, allocator);
+                addDecimal(json, "mk", fees.maker);
+                addDecimal(json, "tk", fees.taker);
+                addDecimal(json, "mkb", settlement.makerFeeBase);
+                addDecimal(json, "mkr", settlement.makerRefund);
+                addDecimal(json, "tkb", settlement.takerFeeBase);
+                addDecimal(json, "tkr", settlement.takerRefund);
             });
+        addDecimal(json, "qs", settlement.quoteSettled);
     };
     taosim::json::serializeHelper(json, key, serialize);
 }
@@ -162,6 +208,7 @@ void TradeLogContext::jsonSerialize(rapidjson::Document& json, const std::string
                 json.AddMember(
                     "taker", rapidjson::Value{taosim::util::decimal2double(fees.taker)}, allocator);
             });
+        serializeSettlement(json, settlement);
     };
     taosim::json::serializeHelper(json, key, serialize);
 }
@@ -176,7 +223,8 @@ TradeLogContext::Ptr TradeLogContext::fromJson(const rapidjson::Value& json)
         json["bookId"].GetUint(),
         taosim::matching::Fees{
             .maker = taosim::json::getDecimal(json["fees"]["maker"]),
-            .taker = taosim::json::getDecimal(json["fees"]["taker"])});
+            .taker = taosim::json::getDecimal(json["fees"]["taker"])},
+        settlementFromJson(json));
 }
 
 //-------------------------------------------------------------------------

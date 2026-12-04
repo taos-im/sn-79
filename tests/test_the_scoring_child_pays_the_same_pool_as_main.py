@@ -2,7 +2,7 @@
 """The scoring child and main build the emission vector through one function, so a pool setting cannot be paid
 one way by main and another by the child. The child handled 'proportional' only and fell through to the Pareto
 ladder under 'proportional_both', so in cutover mode main adopted ladder vectors after every restart until the
-child's VERIFY mismatches suspended it (mainnet, 28 September 2026, 15:05 to 15:20 UTC).
+child's VERIFY mismatches suspended it.
 
 Each round's trading vector is also normalised to sum 1 before the moving average. The ladder's output is not
 (about 390 per round on 257 uids) and the pool's is, so without it a ladder round outweighed hundreds of pool

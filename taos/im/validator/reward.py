@@ -23,6 +23,7 @@ two-pool (trading + training) reward tensors.
 """
 
 import collections
+import math
 import time
 import torch
 import bittensor as bt
@@ -941,7 +942,8 @@ def score_uid(validator_data: Dict, uid: int) -> Tuple[float, float]:
         uid_kappa['making_basis'] = _d.get('making_basis') if _d else None
         uid_kappa['present'] = ((1.0 if _d.get('present', True) else 0.0) if _d else None)
         # 0.6.2 skill-leg quantities, published whatever the dials say so a form can be read before it pays.
-        for _k in ('skill_mark_alt', 'skill_net_alpha_mark_alt', 'maker_notional_two_sided', 'at_best_seconds', 'best_size', 'skill_books_kept', 'skill_pool_factor', 'notional',
+        for _k in ('making_paid', 'skill_factor',
+                   'skill_mark_alt', 'skill_net_alpha_mark_alt', 'skill_mark_closeout', 'skill_net_alpha_mark_closeout', 'maker_notional_two_sided', 'at_best_seconds', 'best_size', 'skill_books_kept', 'skill_pool_factor', 'notional',
                    'presence_share', 'skill_coverage_factor', 'coverage_books',
                    'skill_p11_factor', 'skill_net_alpha', 'skill_shrunk_self', 'skill_shrunk_eb', 'conjunction',
                    'dust_takes', 'dust_makes', 'dust_take_share'):
@@ -1169,7 +1171,7 @@ def making_pool_inputs(detail, all_uids, trading_scores, w, w_make):
     for uid in all_uids:
         d = detail.get(uid) or {}
         term[uid] = w * w_make * float(d.get('making_rank') or 0.0)
-        raw[uid] = max(0.0, float(d.get('making_raw') or 0.0)) if d.get('present', True) else 0.0
+        raw[uid] = max(0.0, _making_credit(d)) if d.get('present', True) else 0.0
     tot = sum(raw.values())
     share = {uid: (raw[uid] / tot if tot > 0 else 0.0) for uid in all_uids}
     ladder = {uid: max(0.0, float(trading_scores.get(uid, 0.0)) - term[uid]) for uid in all_uids}
@@ -1232,8 +1234,139 @@ def skill_pool_share(detail, all_uids, min_books):
               and int(d.get("skill_books") or 0) >= int(min_books or 0))
         raw[uid] = (max(0.0, float(d.get("skill_net_alpha") or 0.0)) * float(d.get("skill_p11_factor", 1.0) or 0.0)
                     if ok else 0.0)
+        if "skill_factor" in d:
+            raw[uid] *= float(d["skill_factor"])
     tot = sum(raw.values())
     return {uid: (raw[uid] / tot if tot > 0 else 0.0) for uid in all_uids}
+
+
+def _making_credit(d) -> float:
+    """The making credit the pool shares: the scoring-rule dials' paid credit when they set one, else making_raw."""
+    if "making_paid" in d:
+        return float(d["making_paid"])
+    return float(d.get('making_raw') or 0.0)
+
+
+# a persistence window for skill_persist_windows: one simulated hour
+RULE_WINDOW_NS = 3600 * 10 ** 9
+
+
+def making_rule_credit(credit, alpha, mtm, quality, offset=0.0, pnl_penalty=0.0, quality_floor=0.0) -> float:
+    """A uid's making credit under the making-side scoring-rule dials, each off at 0: the negative inventory alpha
+    offset, max(0, credit + offset * min(0, alpha)); then the mark-to-market penalty, max(0, credit + pnl_penalty *
+    min(0, mtm)); then the markout-quality floor, no credit at a quality under it."""
+    c = max(0.0, float(credit))
+    if offset > 0.0:
+        c = max(0.0, c + float(offset) * min(0.0, float(alpha)))
+    if pnl_penalty > 0.0:
+        c = max(0.0, c + float(pnl_penalty) * min(0.0, float(mtm)))
+    if quality_floor > 0.0 and float(quality) < float(quality_floor):
+        c = 0.0
+    return c
+
+
+def _mean_book_alpha(net_alpha, books) -> float:
+    b = int(books or 0)
+    return float(net_alpha or 0.0) / b if b > 0 else 0.0
+
+
+def skill_t_stat(net_alpha, books, shrunk_self) -> float:
+    """A uid's mean per-book alpha in standard errors, read from the self-normalising shrink (shrunk = m^3 / (m^2 +
+    se^2), so se^2 = m^3 / shrunk - m^2); 0 for a non-positive mean or shrink, 50 when the books agree exactly."""
+    m, sh = _mean_book_alpha(net_alpha, books), float(shrunk_self or 0.0)
+    if m <= 0.0 or sh <= 0.0:
+        return 0.0
+    se2 = m ** 3 / sh - m * m
+    return m / math.sqrt(se2) if se2 > 0.0 else 50.0
+
+
+def skill_rule_factor(net_alpha, books, shrunk_self, shrunk_eb, shrink="off", power=1.0, min_t=0.0) -> float:
+    """The factor on a uid's skill pool weight under the skill-side scoring-rule dials, 1 when they are off: the
+    noise shrink, (shrunk mean / mean) ** power clamped to [0, 1] and 0 for a non-positive mean; then the t
+    threshold, 0 under min_t."""
+    g = 1.0
+    if shrink in ("eb", "self"):
+        m = _mean_book_alpha(net_alpha, books)
+        sh = float((shrunk_eb if shrink == "eb" else shrunk_self) or 0.0)
+        g *= (max(0.0, min(1.0, sh / m)) if m > 0.0 else 0.0) ** float(power)
+    if min_t > 0.0 and skill_t_stat(net_alpha, books, shrunk_self) < float(min_t):
+        g = 0.0
+    return g
+
+
+def note_window_alpha(hist, uid, window, alpha) -> None:
+    """Keep a uid's net alpha at the latest state of a window ({uid: {window: alpha}}); a later state of the same
+    window overwrites it, so the window's last state is what counts."""
+    hist.setdefault(uid, {})[int(window)] = float(alpha)
+
+
+def skill_persist_ok(hist, uid, window, k) -> bool:
+    """Whether a uid's alpha was positive at the end of each of the k - 1 windows before `window`; always true when
+    k is 0 or 1 (off). A window with no record fails it."""
+    if int(k or 0) < 2:
+        return True
+    h = hist.get(uid) or {}
+    return all(h.get(int(window) - j, 0.0) > 0.0 for j in range(1, int(k)))
+
+
+def rule_dials(dcfg) -> dict:
+    """The scoring-rule dials, read once per scoring."""
+    return {
+        "offset": float(debeta_dial(dcfg, 'making_alpha_offset') or 0.0),
+        "offset_classes": [c.strip() for c in str(debeta_dial(dcfg, 'making_alpha_offset_classes') or '').split(',')
+                           if c.strip()],
+        "pnl_penalty": float(debeta_dial(dcfg, 'making_pnl_penalty') or 0.0),
+        "quality_floor": float(debeta_dial(dcfg, 'making_quality_floor') or 0.0),
+        "shrink": str(debeta_dial(dcfg, 'skill_shrink') or 'off'),
+        "shrink_power": float(debeta_dial(dcfg, 'skill_shrink_power') or 1.0),
+        "min_t": float(debeta_dial(dcfg, 'skill_min_t') or 0.0),
+        "persist": int(debeta_dial(dcfg, 'skill_persist_windows') or 0),
+    }
+
+
+def apply_rule_dials(self, dials, detail, key, name, books, flat, now) -> None:
+    """Set each uid's paid making credit ('making_paid') and skill factor ('skill_factor') in one class's detail (or
+    the flat detail) from the scoring-rule dials; with every dial off nothing is set, so the pools pay what they paid
+    without the dials. `key` names the persistence history ('flat' or 'class:<name>', so a layout change that moves a
+    class keeps its history with it), `name` the class for the offset's class list,
+    `books` its books for the mark-to-market (None: every book), `flat` the flat detail whose markout quality is read
+    for every class."""
+    offset = dials["offset"] if (not dials["offset_classes"] or name in dials["offset_classes"]) else 0.0
+    making_on = offset > 0.0 or dials["pnl_penalty"] > 0.0 or dials["quality_floor"] > 0.0
+    skill_on = dials["shrink"] in ("eb", "self") or dials["min_t"] > 0.0 or dials["persist"] >= 2
+    if not (making_on or skill_on):
+        return
+    mtm_of = getattr(self, 'debeta_mtm', None) or {}
+    window = int((now if now is not None else getattr(self, 'simulation_timestamp', 0) or 0) // RULE_WINDOW_NS)
+    hist = None
+    if dials["persist"] >= 2:
+        store = getattr(self, '_debeta_rule_history', None)
+        if not isinstance(store, dict):
+            store = {}
+            self._debeta_rule_history = store
+        hist = store.setdefault(key, {})
+        if any(w > window for h in hist.values() for w in h):
+            hist.clear()        # a new run: simulated time started again
+    for u, d in detail.items():
+        if making_on:
+            fd = (flat or {}).get(u) or {}
+            cap = float(fd.get('making_captured') or 0.0)
+            quality = float(fd.get('making_realized') or 0.0) / cap if cap > 0.0 else 0.0
+            mtm = sum(float(v or 0.0) for b, v in (mtm_of.get(u) or {}).items() if books is None or b in books)
+            d['making_paid'] = making_rule_credit(float(d.get('making_raw') or 0.0),
+                                                  float(d.get('skill_net_alpha') or 0.0), mtm, quality,
+                                                  offset, dials["pnl_penalty"], dials["quality_floor"])
+        if skill_on:
+            alpha = float(d.get('skill_net_alpha') or 0.0)
+            g = skill_rule_factor(alpha, d.get('skill_books'), d.get('skill_shrunk_self'), d.get('skill_shrunk_eb'),
+                                  dials["shrink"], dials["shrink_power"], dials["min_t"])
+            if hist is not None:
+                if not skill_persist_ok(hist, u, window, dials["persist"]):
+                    g = 0.0
+                note_window_alpha(hist, u, window, alpha)
+                for w in [w for w in hist[u] if w < window - dials["persist"]]:
+                    del hist[u][w]
+            d['skill_factor'] = g
 
 
 def allocate_trading(ladder_scores, making_share, pool, all_uids, config, skill_share=None):
@@ -1525,7 +1658,7 @@ def class_pool_shares(details_by_class, weights, all_uids, bars, handover=None, 
     """
     making_by, skill_by = {}, {}
     for c, detail in details_by_class.items():
-        raw = {u: (max(0.0, float((detail.get(u) or {}).get('making_raw') or 0.0))
+        raw = {u: (max(0.0, _making_credit(detail.get(u) or {}))
                    if (detail.get(u) or {}).get('present', True) else 0.0) for u in all_uids}
         tot = sum(raw.values())
         making_by[c] = {u: (raw[u] / tot if tot > 0 else 0.0) for u in all_uids}
@@ -1607,7 +1740,7 @@ def paid_skill_share(pool_mode, pool, detail, all_uids, skill_min_books, class_s
 
 def note_skill_share(kappa_values, skill_share, all_uids) -> None:
     """Each uid's paid skill share, normalized, on its kappa_values row as 'skill_share', beside 'making_share', for
-    the report's debeta_skill_share gauge (0.6.8: the board counts the paid skill, not the flat rank); None when the
+    the report's debeta_skill_share gauge (0.6.8: the gauge counts the paid skill, not the flat rank); None when the
     pool pays no skill apart."""
     tot = sum(max(0.0, float(v)) for v in (skill_share or {}).values()) if skill_share is not None else 0.0
     for uid in all_uids:
@@ -1789,6 +1922,20 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
         _alt_floor = median_abs_floor({u: list(b.values()) for u, b in _alt_by_book.items()}, scale=float(dcfg.floor_scale))
         alt_skill = {u: kappa_floored(list(b.values()), _alt_floor, _bar) for u, b in _alt_by_book.items()}
         alt_net = {u: sum(float(a) for a in b.values()) for u, b in _alt_by_book.items()}
+        # the close-out mark's skill (scoring.debeta.mark_closeout): the same derivation on the leg that
+        # values each position at its close-out against the book; published per uid, never paid
+        _co_mtm = getattr(self, 'debeta_mtm_co', None) or {}
+        _co_by_book = ((book_alphas_split(getattr(self, 'debeta_mtm_co_hist', {}) or {}, getattr(self, 'debeta_invsum_co_hist', {}) or {},
+                                          getattr(self, 'debeta_invn_co_hist', {}) or {}, getattr(self, 'debeta_drift_co_hist', {}) or {},
+                                          _seam, only=_traded)
+                        if _split else
+                        book_alphas_by_book(_co_mtm, getattr(self, 'debeta_invsum_co', {}) or {},
+                                            getattr(self, 'debeta_invn_co', {}) or {}, getattr(self, 'debeta_drift_co', {}) or {},
+                                            only=_traded))
+                       if _co_mtm else {})
+        _co_floor = median_abs_floor({u: list(b.values()) for u, b in _co_by_book.items()}, scale=float(dcfg.floor_scale))
+        co_skill = {u: kappa_floored(list(b.values()), _co_floor, _bar) for u, b in _co_by_book.items()}
+        co_net = {u: sum(float(a) for a in b.values()) for u, b in _co_by_book.items()}
         # Absolute hurdle on filled notional, and the pool it leaves.
         _hurdle_bps = float(debeta_dial(dcfg, 'skill_hurdle_bps'))
         _hurdle_books = int(debeta_dial(dcfg, 'skill_hurdle_books'))
@@ -1857,7 +2004,7 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
             otr_power=_otr_power,
         )
         # Both making bases per uid, two-sided per book as the pool reads them, and which one pays (1.0 = realized),
-        # so a board shows what the other basis would pay before any dial moves.
+        # so the gauges show what the other basis would pay before any dial moves.
         _rb, _rs = getattr(self, 'realized_buy_sums', {}) or {}, getattr(self, 'realized_sell_sums', {}) or {}
         _cb, _cs = maker_capture_sums(self)
         _cap_credit = balanced_reward_per_book(_cb, _cs, sorted(set(_cb) | set(_cs)))
@@ -1885,6 +2032,8 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
                 _dd['skill_books'] = int(_hurdle_books_by_uid.get(_u, 0))
             _dd['skill_mark_alt'] = float(alt_skill.get(_u, 0.0))
             _dd['skill_net_alpha_mark_alt'] = float(alt_net.get(_u, 0.0))
+            _dd['skill_mark_closeout'] = float(co_skill.get(_u, 0.0))
+            _dd['skill_net_alpha_mark_closeout'] = float(co_net.get(_u, 0.0))
             # the liquidity the uid provides (0.6.5): two-sided maker notional, states at the best, size at the best
             _mbn = (getattr(self, 'debeta_maker_buy_notional', None) or {}).get(_u) or {}
             _msn = (getattr(self, 'debeta_maker_sell_notional', None) or {}).get(_u) or {}
@@ -1899,6 +2048,9 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
             _dd['notional'] = float(sum((_notional.get(_u) or {}).values()))
             _dd['skill_shrunk_self'] = float(_shrunk_self.get(_u, 0.0))
             _dd['skill_shrunk_eb'] = float(_shrunk_eb.get(_u, 0.0))
+        # the scoring-rule dials (each off by default): the paid making credit and the skill factor per uid
+        _rules = rule_dials(dcfg)
+        apply_rule_dials(self, _rules, _detail, 'flat', None, None, _detail, now)
         # PRESENCE GATE: a uid whose last presence_window queries all failed is not scorable this
         # cycle (dropped from the map, so the blend reads 0 and scorable is False); its legs stay in
         # the detail with present=False and its accumulators keep running. The scoring child gets the
@@ -1944,6 +2096,7 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
                 {u: dict(b) for u, b in _mk_s.items()},
                 skill_pool, _cmap)
             _details, _bars = {}, {}
+            _cnames = class_names_by_index(self)
             # each uid's filled notional per class, summed in the books' order as the per-class sums were
             _notional_by_class = {}
             for _u, _nb in (getattr(self, 'debeta_notional', {}) or {}).items():
@@ -1982,6 +2135,8 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
                     _dd['notional'] = float((_notional_by_class.get(_u) or {}).get(_c, 0))
                     _dd['skill_shrunk_self'] = float(_cself.get(_u, 0.0))
                     _dd['skill_shrunk_eb'] = float(_ceb.get(_u, 0.0))
+                _cname = _cnames[int(_c)] if 0 <= int(_c) < len(_cnames) else str(_c)
+                apply_rule_dials(self, _rules, _cd, f"class:{_cname}", _cname, set(_part['books']), _detail, now)
                 _details[_c] = _cd
             # the run-boundary handover (0.6.6): carried class shares blended in, a new class ramped in; the vectors
             # each class pays this cycle are kept by name for the next boundary
@@ -1994,7 +2149,7 @@ def compute_debeta_scores(self: 'Validator', absent=None, presence=None, now=Non
                 bt.logging.info(handover_log_line(_handover, _cw, _names))
             self._debeta_class_vectors = {(_names[c] if 0 <= int(c) < len(_names) else str(c)): v
                                           for c, v in _vectors.items()}
-            # what the board's carry line reads while a class that lost books carries its standing (0.6.8)
+            # published as gauges while a class that lost books carries its standing (0.6.8)
             self._debeta_carry = carry_report(getattr(self, '_debeta_handover', None), self._debeta_class_vectors,
                                               _handover, _names)
             self._debeta_class_summary = class_summary(_details, _cw, _bars, {c: p['n_books'] for c, p in _by_class.items()})
@@ -2045,7 +2200,7 @@ def carry_report(handover, vectors, handover_now, names) -> dict:
     """``{class name: {'w', 'carried', 'paid'}}`` for each class the live run-boundary handover carries: the weight
     this scoring paid the carried shares at (``handover_now``, class_handover_now's), the carried making and skill
     shares (``handover``, the raw _debeta_handover keyed by name) and the shares paid (``vectors``, by name); {} with no
-    live handover or nothing carried. The board's carry line bounds the paid by the carried within 1 - w."""
+    live handover or nothing carried. A reader can check the paid against the carried within 1 - w."""
     if not handover_now:
         return {}
     w = float(handover_now.get('w') or 0.0)

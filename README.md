@@ -102,6 +102,8 @@ The construction of a fully detailed limit order book is a key advantage of util
 
 The simulator is designed to maintain any number of orderbooks simultaneously, ensuring statistical significance of the results observed by providing many realizations over which to verify the outcomes.
 
+**The book layout of a release** is its default wrapper, `simulate/trading/run/config/multiasset_simulation_0.xml`: 0.6.9 runs four asset classes (`simulation_0` to `simulation_3`) of 96 books each, 384 books in all, every class six realizations of sixteen books (0.6.8 ran four classes of 64; 0.6.7 ran 128, 64 and 64 on `multiasset_simulation_0_128_64_64.xml`). A run keeps the layout it started on until its boundary, so a validator updated mid-run changes layout with its next run, not at the update. The validator scores on the code defaults in `taos/im/config/__init__.py` with no overrides (the skill bar is a share of each class's books). Agents never hard-code the layout: every state update's `config` names each book's class, tick, lot and minimum order, and [`agents/MIGRATION_0.6.3.md`](agents/MIGRATION_0.6.3.md) shows how an agent reads it.
+
 The simulator additionally includes implementations of the "background agents" which create the basic conditions of the markets in which distributed agents (miners) trade.  It is the parameterization of the background model which these agents comprise that determines the high-level behaviour of the simulated orderbooks.  The model implemented is based on well-established research in the field; for some background and details see [Chiarella et. al. 2007](https://arxiv.org/abs/0711.3581) and [Vuorenmaa & Wang 2014](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2336772).
 
 ### Validator <span id="technical-validator"><span>
@@ -138,15 +140,17 @@ The gradient server can run on the same host as the validator (loopback, no API 
 <div style="page-break-after: always;"></div>
 
 ## Requirements <span id="requirements"><span>
-Requirements are subject to change as the subnet matures and evolves; this section describes the recommended resources to be available for the initial simulation conditions.  We currently run 128 orderbooks in a simulation, in eight markets of sixteen books, each market with its own population of background agents (the 0.6.5 default layout, which mainnet runs, gives them three asset classes: four markets of `simulation_0` on books 0 to 63, two of `simulation_1` on books 64 to 95 and two of `simulation_2` on books 96 to 127), while the aim in the near- to mid-term is to reach 1,000+ simulated orderbooks in order to achieve a meaningful level of statistical significance in the evaluation of results.
+Requirements are subject to change as the subnet matures and evolves; this section describes the recommended resources to be available for the initial simulation conditions.  A release's default layout (the Simulator section above) runs 384 orderbooks in a simulation, twenty-four realizations of sixteen books, each realization with its own population of background agents, in four asset classes of six realizations each (`simulation_0` on books 0 to 95, `simulation_1` on 96 to 191, `simulation_2` on 192 to 287 and `simulation_3` on 288 to 383), while the aim in the near- to mid-term is to reach 1,000+ simulated orderbooks in order to achieve a meaningful level of statistical significance in the evaluation of results.
 
 ### Validator <span id="requirements-validator"><span>
 Validators need to host the C++ simulator as well as the Python validator.  In the early days of the subnet, the number of orderbooks simulated as well as the count and type of background agents will be reduced so as to limit the requirements before the subnet matures and sufficient emissions are gained to justify the expense of hosting more powerful machinery.  Basic requirements:
 
-- 32GB RAM
+- 32GB RAM (64GB when running GenTRX)
 - 16 CORE CPU
 - Ubuntu >= 22.04
 - g++ 14.
+
+At the 384-book layout of 0.6.9 the simulator and the Python validator take about 15 GB together, and a validator that runs GenTRX needs a further 21 to 25 GB for its gradient server (under 9 GB at the 256-book layout of 0.6.8). Memory grows with the book count, so a validator planning for the layouts ahead should prepare a larger machine.
 
 We hope to increase both major parameters significantly so that validators may wish to prepare a larger machine for easier expansion.  It should be noted however that increasing the CPU resources available will result in a faster progression of simulations due to multi-threaded processing of the orderbook realizations.  This should not inherently be a problem, but may cause divergences in scoring if there is a major discrepancy in resources with the other validators in the subnet.  We plan to communicate the setup employed by our validator whenever changes are made, and will enable to configure the resources allocated for simulation processing if necessary.
 
@@ -189,8 +193,8 @@ details announced before it does.
 
 **The exchange interface needs no change to a simulation agent.** Nothing in it requires a change to an agent
 that trades the simulation, and no exchange payload can reach a mainnet miner. See
-[`agents/MIGRATION_0.6.0.md`](agents/MIGRATION_0.6.0.md); for the multi-class simulation layout (0.6.3, 0.6.5) see
-[`agents/MIGRATION_0.6.3.md`](agents/MIGRATION_0.6.3.md).
+[`agents/MIGRATION_0.6.0.md`](agents/MIGRATION_0.6.0.md); for reading the multi-class simulation layout (0.6.3 and
+later) see [`agents/MIGRATION_0.6.3.md`](agents/MIGRATION_0.6.3.md); the release's own layout is named under Simulator above.
 
 **What differs from the simulation.** The interface is shared, but the venue is real, and three differences
 cost people orders:
@@ -211,7 +215,7 @@ aliases of `BASE`/`QUOTE`).
 |---|---|
 | Writing an exchange agent | [agents/README.md](agents/README.md), section "Exchange venue behaviours that catch people out" |
 | Migrating an existing agent | [agents/MIGRATION_0.6.0.md](agents/MIGRATION_0.6.0.md) |
-| Agents on the multi-class layout (0.6.3, 0.6.5) | [agents/MIGRATION_0.6.3.md](agents/MIGRATION_0.6.3.md) |
+| Agents on the multi-class layout (0.6.3 and later; the current layout is named above, under Simulator) | [agents/MIGRATION_0.6.3.md](agents/MIGRATION_0.6.3.md) |
 | Full agent guide | [agents/README.md](agents/README.md) |
 | Exchange UI | [mvtrx.ai](https://mvtrx.ai) |
 | Market data and terminal | [mvtrx.fi](https://mvtrx.fi) |

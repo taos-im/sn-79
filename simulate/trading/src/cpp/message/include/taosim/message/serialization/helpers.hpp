@@ -38,6 +38,12 @@ void packMessagePayload(auto& o, MessagePayload::Ptr payload)
     else if (auto pld = std::dynamic_pointer_cast<PlaceOrderLimitErrorResponsePayload>(payload)) {
         o.pack(*pld);
     }
+    else if (auto pld = std::dynamic_pointer_cast<ReplaceOrderPayload>(payload)) {
+        o.pack(*pld);
+    }
+    else if (auto pld = std::dynamic_pointer_cast<ReplaceOrderErrorResponsePayload>(payload)) {
+        o.pack(*pld);
+    }
     else if (auto pld = std::dynamic_pointer_cast<RetrieveOrdersPayload>(payload)) {
         o.pack(*pld);
     }

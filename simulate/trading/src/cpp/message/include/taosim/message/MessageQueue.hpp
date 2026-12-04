@@ -66,6 +66,8 @@ private:
         // per call: copy-in + destroy) on every heap compare. With ~thousands
         // of messages per tick this is a real cost.
         bool operator()(const PrioritizedMessageWithId& lhs, const PrioritizedMessageWithId& rhs);
+
+        [[nodiscard]] static bool isExpiry(const Message& msg) noexcept;
     };
 
     [[nodiscard]] const PrioritizedMessageWithId& prioTop() const { return m_queue.top(); }

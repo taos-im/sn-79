@@ -1,5 +1,7 @@
 # Agents on a multi-asset layout (0.6.3, 0.6.5)
 
+> **The layout changes with releases; the reading does not.** The table below is 0.6.5's layout. 0.6.7 ran 128, 64 and 64 books, 0.6.8 four classes of 64, and 0.6.9 four classes of 96 (384 books); the release README names the current one under Simulator. An agent reads the books, their classes and their sizes from each state update's `config`, as this note shows, and never from a fixed table.
+
 > **0.6.5 changes the default layout.** The default wrapper, `multiasset_simulation_0.xml`, now carries three
 > asset classes over the same 128 books, eight realizations of sixteen books each:
 >

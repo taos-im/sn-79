@@ -3,8 +3,8 @@
 """The metrics server binds `--prometheus.host` (every interface by default, so the existing scrapers keep working),
 bounds the requests each client address has in flight (no global cap, so other clients cannot crowd out our own
 scraper; the bound itself is driven in test_one_metrics_client_cannot_crowd_out_another.py), writes no line per
-request, and its combined /metrics carries the board families only: the two bulk families (agent, trades) keep their
-own paths.
+request, and its combined /metrics carries every family but the two bulk ones (agent, trades), which keep their own
+paths.
 
 The reporting service is a separate process that parses its own arguments, so the validator forwards the host to it,
 and the child's parser accepts it."""

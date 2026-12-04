@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Rayleigh Research <to@rayleigh.re>
 # SPDX-License-Identifier: MIT
-"""A per-registry metrics endpoint renders that registry alone, and the board's /metrics renders no bulk registry.
+"""A per-registry metrics endpoint renders that registry alone, and the default /metrics renders no bulk registry.
 
 Each registry renders on its own, once per cycle, under its own lock, so a small registry's endpoint never waits behind
 the bulk agent and trade registries. Each body is that registry's own UTF-8 encoding, so a non-ASCII label cannot shift

@@ -88,6 +88,11 @@ struct DeliveredSeed
 };
 [[nodiscard]] std::optional<DeliveredSeed> readStepSeed(const msgpack::object& batch);
 
+// Whether the validator's answer is the answer to the state published at `published`: false only when its "answers"
+// member names another state's timestamp (a late answer to a state sent again after a reply timeout). An answer
+// naming none, or naming it in another form, is taken, as from a validator that does not name it.
+[[nodiscard]] bool answersState(const msgpack::object& answer, Timestamp published);
+
 }  // namespace taosim::simulation
 
 //-------------------------------------------------------------------------

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <taosim/matching/Fees.hpp>
+#include <taosim/matching/Settlement.hpp>
 #include "JsonSerializable.hpp"
 #include "Order.hpp"
 #include "Timestamp.hpp"
@@ -121,6 +122,7 @@ struct TradeContext : public JsonSerializable
     AgentId aggressingAgentId;
     AgentId restingAgentId;
     taosim::matching::Fees fees;
+    taosim::matching::Settlement settlement;
     // SL/TP close metadata — 0/0 for regular orders.
     uint8_t aggressingCloseReason{0};   // 0=none, 1=SL, 2=TP
     OrderID aggressingOriginatingOrderId{0};
@@ -135,11 +137,13 @@ struct TradeContext : public JsonSerializable
         BookId bookId,
         AgentId aggressingAgentId,
         AgentId restingAgentId,
-        taosim::matching::Fees fees) noexcept
-        : bookId{bookId},
-          aggressingAgentId{aggressingAgentId},
-          restingAgentId{restingAgentId},
-          fees{fees}
+        taosim::matching::Fees fees,
+        taosim::matching::Settlement settlement = {}) noexcept
+        : bookId{bookId}
+        , aggressingAgentId{aggressingAgentId}
+        , restingAgentId{restingAgentId}
+        , fees{fees}
+        , settlement{settlement}
     {}
 
     virtual void jsonSerialize(
@@ -147,7 +151,7 @@ struct TradeContext : public JsonSerializable
 
     [[nodiscard]] static TradeContext fromJson(const rapidjson::Value& json);
 
-    MSGPACK_DEFINE_MAP(bookId, aggressingAgentId, restingAgentId, fees);
+    MSGPACK_DEFINE_MAP(bookId, aggressingAgentId, restingAgentId, fees, settlement);
 };
 
 //-------------------------------------------------------------------------
@@ -160,6 +164,7 @@ struct TradeLogContext : public JsonSerializable
     AgentId restingAgentId;
     BookId bookId;
     taosim::matching::Fees fees;
+    taosim::matching::Settlement settlement;
     // SL/TP close metadata — 0/0 for regular orders.
     uint8_t aggressingCloseReason{0};   // 0=none, 1=SL, 2=TP
     OrderID aggressingOriginatingOrderId{0};
@@ -174,11 +179,13 @@ struct TradeLogContext : public JsonSerializable
         AgentId aggressingAgentId,
         AgentId restingAgentId,
         BookId bookId,
-        taosim::matching::Fees fees) noexcept
-        : aggressingAgentId{aggressingAgentId},
-          restingAgentId{restingAgentId},
-          bookId{bookId},
-          fees{fees}
+        taosim::matching::Fees fees,
+        taosim::matching::Settlement settlement = {}) noexcept
+        : aggressingAgentId{aggressingAgentId}
+        , restingAgentId{restingAgentId}
+        , bookId{bookId}
+        , fees{fees}
+        , settlement{settlement}
     {}
 
     void L3Serialize(rapidjson::Document& json, const std::string& key = {}) const;
@@ -196,7 +203,7 @@ struct TradeLogContext : public JsonSerializable
 
     [[nodiscard]] static Ptr fromJson(const rapidjson::Value& json);
 
-    MSGPACK_DEFINE_MAP(bookId, aggressingAgentId, restingAgentId, fees);
+    MSGPACK_DEFINE_MAP(bookId, aggressingAgentId, restingAgentId, fees, settlement);
 };
 
 //-------------------------------------------------------------------------

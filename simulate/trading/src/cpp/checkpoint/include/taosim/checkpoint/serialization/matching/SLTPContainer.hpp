@@ -213,6 +213,8 @@ struct convert<taosim::matching::SLTPPerBook>
                         taosim::decimal_t slPrice{}, tpPrice{};
                         OrderID slOrderId{}, tpOrderId{};
                         taosim::decimal_t volume{};
+                        OrderID slotOrderId{};
+                        std::optional<bool> fired;
 
                         for (const auto& [sk, sv] : sObj.via.map) {
                             auto skey = sk.as<std::string_view>();
@@ -223,10 +225,16 @@ struct convert<taosim::matching::SLTPPerBook>
                             else if (skey == "tpPrice")   tpPrice   = sv.as<taosim::decimal_t>();
                             else if (skey == "tpOrderId") tpOrderId = sv.as<OrderID>();
                             else if (skey == "volume")    volume    = sv.as<taosim::decimal_t>();
+                            else if (skey == "orderId")   slotOrderId = sv.as<OrderID>();
+                            else if (skey == "fired")     fired     = sv.as<bool>();
                         }
 
                         taosim::matching::Slot slot;
                         slot.volume = volume;
+                        slot.originatingOrderId = slotOrderId;
+                        // A checkpoint without the fired flag: a slot whose triggers are both gone can only be one that fired,
+                        // since one whose order was removed leaves the FIFO with them.
+                        slot.fired = fired.value_or(slAtEnd && tpAtEnd);
 
                         slot.slIter = v.triggers.end();
                         if (!slAtEnd) {
@@ -309,7 +317,7 @@ struct pack<taosim::matching::SLTPPerBook>
                 for (const auto& slot : slotList) {
                     const bool slAtEnd = (slot.slIter == v.triggers.end());
                     const bool tpAtEnd = (slot.tpIter == v.triggers.end());
-                    o.pack_map(7);
+                    o.pack_map(9);
                     o.pack("slAtEnd");   o.pack(slAtEnd);
                     o.pack("slPrice");   o.pack(slAtEnd ? taosim::decimal_t{0} : slot.slIter->first);
                     o.pack("slOrderId");
@@ -319,6 +327,8 @@ struct pack<taosim::matching::SLTPPerBook>
                     o.pack("tpOrderId");
                     o.pack(tpAtEnd ? OrderID{} : slot.tpIter->second.originatingOrderId);
                     o.pack("volume");    o.pack(slot.volume);
+                    o.pack("orderId");   o.pack(slot.originatingOrderId);
+                    o.pack("fired");     o.pack(slot.fired);
                 }
             }
         }

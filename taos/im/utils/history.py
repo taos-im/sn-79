@@ -8,11 +8,22 @@ from loky.backend.context import set_start_method
 set_start_method('forkserver', force=True)
 from loky import get_reusable_executor, as_completed
 from loky.process_executor import BrokenProcessPool, TerminatedWorkerError
+import atexit
 import logging
 import time
 import copy
 
 logger = logging.getLogger(__name__)
+
+
+def _shutdown_rebuild_workers():
+    try:
+        get_reusable_executor().shutdown(wait=False, kill_workers=True)
+    except Exception:
+        pass
+
+
+atexit.register(_shutdown_rebuild_workers)
 
 
 def _add(side, price, delta, volume_decimals):
@@ -143,7 +154,8 @@ def batch_history(snapshots, events, batches, volume_decimals):
         dict: Mapping of book_id (int) to (history_dict, trades_dict) tuples.
     """
     history_batches= []
-    pool = get_reusable_executor(max_workers=len(batches))
+    # idle workers exit after a minute, and the executor goes with the process
+    pool = get_reusable_executor(max_workers=len(batches), timeout=60)
     tasks = {}
     for batch in batches:
         task = pool.submit(history_batch, {book_id : snapshots[book_id] for book_id in batch}, {book_id : events[book_id] for book_id in batch}, volume_decimals)

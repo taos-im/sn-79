@@ -91,55 +91,73 @@ accounting::AccountRegistry& ClearingManager::accounts() noexcept
 
 //-------------------------------------------------------------------------
 
+OrderPlacementValidator::ExpectedResult ClearingManager::validateOrder(const OrderDesc& orderDesc)
+{
+    return std::visit(
+        [&](auto&& desc) -> OrderPlacementValidator::ExpectedResult {
+            using T = std::remove_cvref_t<decltype(desc)>;
+            if constexpr (std::same_as<T, MarketOrderDesc>) {
+                return m_orderPlacementValidator.validateMarketOrderPlacement(
+                    accounts()[desc.agentId],
+                    m_exchange->books()[desc.payload->bookId],
+                    desc.payload,
+                    *m_feePolicy,
+                    m_exchange->getMaxLeverage(),
+                    m_exchange->getMaxLoan(),
+                    accounts().getAgentId(desc.agentId));
+            }
+            else if constexpr (std::same_as<T, LimitOrderDesc>) {
+                return m_orderPlacementValidator.validateLimitOrderPlacement(
+                    accounts()[desc.agentId],
+                    m_exchange->books()[desc.payload->bookId],
+                    desc.payload,
+                    *m_feePolicy,
+                    m_exchange->getMaxLeverage(),
+                    m_exchange->getMaxLoan(),
+                    accounts().getAgentId(desc.agentId));
+            }
+            else {
+                static_assert(false, "Unrecognized Order descriptor");
+            }
+        },
+        orderDesc);
+}
+
+//-------------------------------------------------------------------------
+
 OrderResult ClearingManager::handleOrder(const OrderDesc& orderDesc)
 {
-    const auto [agentId, bookId, quantity, price, expectedValidationResult] =
-        std::visit(
-            [&](auto&& desc) {
-                using T = std::remove_cvref_t<decltype(desc)>;
-                if constexpr (std::same_as<T, MarketOrderDesc>) {
-                    return std::make_tuple(
-                        desc.agentId,
-                        desc.payload->bookId,
-                        desc.payload->volume,
-                        0_dec,
-                        m_orderPlacementValidator.validateMarketOrderPlacement(
-                            accounts()[desc.agentId],
-                            m_exchange->books()[desc.payload->bookId],
-                            desc.payload,
-                            *m_feePolicy,
-                            m_exchange->getMaxLeverage(),
-                            m_exchange->getMaxLoan(),
-                            accounts().getAgentId(desc.agentId)));
-                }
-                else if constexpr (std::same_as<T, LimitOrderDesc>) {
-                    return std::make_tuple(
-                        desc.agentId,
-                        desc.payload->bookId,
-                        desc.payload->volume,
-                        desc.payload->price,
-                        m_orderPlacementValidator.validateLimitOrderPlacement(
-                            accounts()[desc.agentId],
-                            m_exchange->books()[desc.payload->bookId],
-                            desc.payload,
-                            *m_feePolicy,
-                            m_exchange->getMaxLeverage(),
-                            m_exchange->getMaxLoan(),
-                            accounts().getAgentId(desc.agentId)));
-                }
-                else {
-                    static_assert(false, "Unrecognized Order descriptor");
-                }
-            },
-            orderDesc);
-
+    const auto expectedValidationResult = validateOrder(orderDesc);
     if (!expectedValidationResult.has_value()) {
         return {
             .ec =  expectedValidationResult.error(),
             .orderSize = 0_dec
         };
     }
-    const auto& validationResult = expectedValidationResult.value();
+    return commitOrder(orderDesc, expectedValidationResult.value());
+}
+
+//-------------------------------------------------------------------------
+
+OrderResult ClearingManager::commitOrder(
+    const OrderDesc& orderDesc, const OrderPlacementValidator::Result& validationResult)
+{
+    const auto [agentId, bookId, quantity, price] =
+        std::visit(
+            [&](auto&& desc) {
+                using T = std::remove_cvref_t<decltype(desc)>;
+                if constexpr (std::same_as<T, MarketOrderDesc>) {
+                    return std::make_tuple(desc.agentId, desc.payload->bookId, desc.payload->volume, 0_dec);
+                }
+                else if constexpr (std::same_as<T, LimitOrderDesc>) {
+                    return std::make_tuple(
+                        desc.agentId, desc.payload->bookId, desc.payload->volume, desc.payload->price);
+                }
+                else {
+                    static_assert(false, "Unrecognized Order descriptor");
+                }
+            },
+            orderDesc);
 
     auto& account = accounts().at(agentId);
     m_exchange->markDirty(account, bookId);
@@ -416,7 +434,7 @@ void ClearingManager::handleCancelOrder(const CancelOrderDesc& cancelDesc)
 
 //-------------------------------------------------------------------------
 
-Fees ClearingManager::handleTrade(const TradeDesc& tradeDesc)
+TradeSettlement ClearingManager::handleTrade(const TradeDesc& tradeDesc)
 {
     const auto [bookId, restingAgentId, aggressingAgentId, trade] = tradeDesc;
 
@@ -490,6 +508,8 @@ Fees ClearingManager::handleTrade(const TradeDesc& tradeDesc)
     const decimal_t bestBid = markPrice(m_exchange->books()[bookId]->bestBid());
     const decimal_t bestAsk = markPrice(m_exchange->books()[bookId]->bestAsk());
     const bool banded = m_exchange->config().parameters().maxPriceBand > 0.0;
+
+    Settlement settlement{};
 
     // Policy: The direction of the trade is that of the aggressing order.
     if (trade->direction() == OrderDirection::BUY) {
@@ -572,6 +592,11 @@ Fees ClearingManager::handleTrade(const TradeDesc& tradeDesc)
         const auto aggressingVolume = util::round(totalPrice, m_exchange->config().parameters().quoteIncrementDecimals);
         const auto restingVolume = util::round(trade->volume(), m_exchange->config().parameters().baseIncrementDecimals);
         const auto tradeQuote = util::round(trade->volume() * trade->price(), m_exchange->config().parameters().quoteIncrementDecimals);
+
+        settlement = {
+            .takerFeeBase = fees_taker_base,
+            .takerRefund = fees.taker < 0_dec ? 0_dec : fees_taker_quote,
+            .quoteSettled = aggressingVolume};
 
         m_exchange->simulation()->logDebug(
             "{} | AGENT #{} BOOK {} : COMMIT {} WITH FEE (b:{},q:{})  FOR AGG BUY ORDER #{} AGAINST {} FOR RESTING SELL ORDER #{} (BEST ASK {} | MARGIN={})",
@@ -700,6 +725,11 @@ Fees ClearingManager::handleTrade(const TradeDesc& tradeDesc)
 
         const auto aggressingVolume = util::round(trade->volume(), m_exchange->config().parameters().baseIncrementDecimals);
 
+        settlement = {
+            .makerFeeBase = fees_maker_base,
+            .makerRefund = fees.maker < 0_dec ? 0_dec : fees_maker_quote,
+            .quoteSettled = restingVolume};
+
         
         
         m_exchange->simulation()->logDebug(
@@ -757,7 +787,9 @@ Fees ClearingManager::handleTrade(const TradeDesc& tradeDesc)
             fees.maker, fees.taker);
     }
 
-    return fees;
+    m_feeAccount.collect(bookId, trade->direction(), fees, settlement);
+
+    return {.fees = fees, .settlement = settlement};
 }
 
 //-------------------------------------------------------------------------

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <taosim/checkpoint/CheckpointError.hpp>
+#include <taosim/message/ExchangeOriginated.hpp>
 #include <taosim/checkpoint/CheckpointFormat.hpp>
 #include <taosim/checkpoint/helpers.hpp>
 #include <taosim/checkpoint/serialization/helpers.hpp>
@@ -59,6 +60,29 @@ std::atomic_bool g_stopRequested{false};
 extern "C" void onStopSignal(int) noexcept
 {
     g_stopRequested.store(true, std::memory_order_release);
+}
+
+// The validator's answer in the responses SHM, mapped and unpacked. The mapping is kept with the unpacked object, whose
+// strings may point into it.
+struct ValidatorAnswer
+{
+    bipc::shared_memory_object shm;
+    bipc::mapped_region region;
+    msgpack::object_handle oh;
+};
+
+std::optional<ValidatorAnswer> readValidatorAnswer(std::string_view shmName, size_t bytes)
+{
+    ValidatorAnswer answer;
+    answer.shm = bipc::shared_memory_object{bipc::open_only, shmName.data(), bipc::read_write};
+    answer.region = bipc::mapped_region{answer.shm, bipc::read_write};
+    try {
+        answer.oh = msgpack::unpack(std::bit_cast<const char*>(answer.region.get_address()), bytes);
+    } catch (const std::exception& e) {
+        fmt::println("Error unpacking responses: {}", e.what());
+        return std::nullopt;
+    }
+    return answer;
 }
 
 }  // namespace
@@ -488,13 +512,28 @@ void SimulationManager::publishStateMessagePack()
     // A STOP IS HONOURED WHILE NO VALIDATOR ANSWERS. A stop is acted on once the step completes,
     // after this wait, and a validator that has stopped never answers, so without this the engine
     // waits here until it is killed and writes no shutdown checkpoint. The step then goes unanswered.
+    //
+    // AN ANSWER NAMING ANOTHER STATE IS DROPPED: a late answer to a state sent again after a reply timeout, which taken
+    // as this state's answer put the validator one state behind for good (MultiAssetSimulationOrchestrator.cpp).
+    std::optional<ValidatorAnswer> answer;
     const auto resByteSize = ipc::sendAndAwaitReply(
         *m_validatorReqMessageQueue, *m_validatorResMessageQueue, stream.size(),
         [] { return stopRequested(); },
         [](std::string_view what) {
+            if (what == "stale") return;
             fmt::println("{} /{} timed out, flushing and retrying...",
                 what == "send" ? "Sending to" : "Receive from",
                 what == "send" ? s_validatorReqMessageQueueName : s_validatorResMessageQueueName);
+        },
+        std::chrono::milliseconds{200},
+        [&](size_t bytes) {
+            answer = readValidatorAnswer(s_remoteResponsesShmName, bytes);
+            if (answer && !taosim::simulation::answersState(answer->oh.get(), now)) {
+                fmt::println("Dropped a validator answer to another state; waiting for the answer to {}", now);
+                answer.reset();
+                return false;
+            }
+            return true;
         });
     if (!resByteSize) {
         fmt::println("Stop requested while waiting for the validator; this step goes unanswered");
@@ -515,19 +554,7 @@ void SimulationManager::publishStateMessagePack()
         m_measurements.t0parse = t;
     }
 
-    bipc::shared_memory_object shmRes{
-        bipc::open_only,
-        s_remoteResponsesShmName.data(),
-        bipc::read_write
-    };
-    bipc::mapped_region resRegion{shmRes, bipc::read_write};
-
-    msgpack::object_handle oh;
-    try {
-        oh = msgpack::unpack(std::bit_cast<const char*>(resRegion.get_address()), *resByteSize);
-    }
-    catch (const std::exception& e) {
-        fmt::println("Error unpacking responses: {}", e.what());
+    if (!answer) {
         if (m_measureStepWallClockTime) {
             const auto t = getTime();
             m_measurements.t1parse = t;
@@ -535,7 +562,7 @@ void SimulationManager::publishStateMessagePack()
         }
         return;
     }
-    msgpack::object obj = oh.get();
+    msgpack::object obj = answer->oh.get();
 
     const Timestamp maxInstructionDelay = reprSimu->config().maxInstructionDelay();
     auto unpackResponse = [&](const msgpack::object& o) {
@@ -572,6 +599,7 @@ void SimulationManager::publishStateMessagePack()
             throw taosim::serialization::MsgPackError{};
         }
         taosim::simulation::checkInstructionDelay(*res.delay, maxInstructionDelay);
+        taosim::message::refuseExchangeOriginated(res.type);
         for (const auto& [k, val] : o.via.map) {
             auto key = k.as<std::string_view>();
             if (key == "payload") {

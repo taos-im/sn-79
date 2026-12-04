@@ -106,3 +106,23 @@ struct pack<taosim::PackedDecimal>
 }  // namespace msgpack
 
 //-------------------------------------------------------------------------
+
+namespace taosim::util
+{
+
+// An on-chain amount on the wire. A double is `rao / 1e9`, read at the chain's nine places by chain2decimal; a
+// packed decimal or an integer reads as the generic decode reads it. For on-chain balances, never for order prices or
+// sizes, whose eight-place truncation is the order grid.
+[[nodiscard]] inline decimal_t chainAmountFromWire(const msgpack::object& o)
+{
+    if (o.type == msgpack::type::FLOAT64) {
+        return chain2decimal(o.as<double>());
+    }
+    decimal_t v;
+    o.convert(v);
+    return v;
+}
+
+}  // namespace taosim::util
+
+//-------------------------------------------------------------------------

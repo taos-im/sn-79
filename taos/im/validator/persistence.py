@@ -129,10 +129,11 @@ def _snap_hist2(h):
 
 _DEBETA_HIST3 = ("debeta_capbuy_hist", "debeta_capsell_hist", "debeta_realbuy_hist", "debeta_realsell_hist", "debeta_mtm_hist", "debeta_invsum_hist", "debeta_cp_hist",
                  "debeta_heldn_hist", "debeta_heldinv_hist", "debeta_helddrift_hist", "debeta_notional_hist",
-                 "debeta_mtm_alt_hist", "debeta_invsum_alt_hist",
+                 "debeta_mtm_alt_hist", "debeta_invsum_alt_hist", "debeta_mtm_co_hist", "debeta_invsum_co_hist",
                  "debeta_maker_buy_notional_hist", "debeta_maker_sell_notional_hist", "debeta_at_best_hist", "debeta_best_size_hist",
                  "debeta_conj_hist", "debeta_captkbuy_hist", "debeta_captksell_hist")
 _DEBETA_HIST2 = ("debeta_invn_hist", "debeta_drift_hist", "debeta_invn_alt_hist", "debeta_drift_alt_hist", "debeta_conj_farm_hist",
+                 "debeta_invn_co_hist", "debeta_drift_co_hist",
                  "debeta_msg_hist", "debeta_fill_hist", "debeta_dusttake_hist", "debeta_dustmake_hist")
 
 
@@ -152,6 +153,13 @@ def load_young_books(raw) -> dict:
     return {"span": int(raw.get("span") or 0), "since": since} if since else {}
 
 
+def load_rule_history(raw) -> dict:
+    """A saved ``debeta_rule_history`` as reward.apply_rule_dials keeps it: {key: {uid: {window: alpha}}}, the uid and
+    the window as ints; {} for none."""
+    return {str(k): {int(u): {int(w): float(a) for w, a in (ws or {}).items()} for u, ws in (us or {}).items()}
+            for k, us in (raw or {}).items()}
+
+
 def build_debeta_state(self) -> dict:
     """The de-beta block of the validator-state file: the TIMESTAMPED HISTORIES (making window + skill
     window) plus the reconstruction STATE (per-book inventory + last price). The running sums are rebuilt
@@ -167,10 +175,16 @@ def build_debeta_state(self) -> dict:
     out["debeta_inv"] = {b: dict(u) for b, u in (getattr(self, 'debeta_inv', {}) or {}).items()}
     out["debeta_pending_inv"] = {int(b): [[int(r), int(u), float(q)] for r, u, q in rows]
                                  for b, rows in (getattr(self, 'debeta_pending_inv', {}) or {}).items() if rows}
+    out["debeta_block_hist"] = {str(k): [[int(c), [int(u) for u in us], float(n)] for c, us, n in rows]
+                                for k, rows in (getattr(self, 'debeta_block_hist', {}) or {}).items() if rows}
     out["debeta_plast"] = dict(getattr(self, 'debeta_plast', {}) or {})
     # the alternative mark's leg (0.6.5): its own inventory and last mark, so its path continues after a restart
     out["debeta_inv_alt"] = {b: dict(u) for b, u in (getattr(self, 'debeta_inv_alt', {}) or {}).items()}
     out["debeta_plast_alt"] = dict(getattr(self, 'debeta_plast_alt', {}) or {})
+    # the close-out mark's leg: its own inventory, last mark and each uid's standing adjustment
+    out["debeta_inv_co"] = {b: dict(u) for b, u in (getattr(self, 'debeta_inv_co', {}) or {}).items()}
+    out["debeta_plast_co"] = dict(getattr(self, 'debeta_plast_co', {}) or {})
+    out["debeta_adj_co"] = {u: dict(b) for u, b in (getattr(self, 'debeta_adj_co', {}) or {}).items() if b}
     # the conjunction's per-book references and the previous state's time (0.6.6), so a resume or a restart goes on
     # from them instead of warming again
     out["debeta_conj_ref"] = {int(b): [r[0], r[1]] for b, r in (getattr(self, 'debeta_conj_ref', {}) or {}).items()}
@@ -181,6 +195,10 @@ def build_debeta_state(self) -> dict:
     out["debeta_handover"] = dict(getattr(self, '_debeta_handover', None) or {})
     # the books a layout change added and when (0.6.7), so a restart inside the lookback keeps the bar where it was
     out["debeta_young_books"] = dict(getattr(self, '_debeta_young_books', None) or {})
+    # the skill persistence history (scoring.debeta.skill_persist_windows), so a restart keeps the windows behind it
+    out["debeta_rule_history"] = {str(k): {str(u): {str(w): float(a) for w, a in (ws or {}).items()}
+                                           for u, ws in (us or {}).items()}
+                                  for k, us in (getattr(self, '_debeta_rule_history', None) or {}).items()}
     return out
 
 
@@ -644,6 +662,30 @@ _SAVE_STREAM_DEPTH = 2
 _SAVE_EVERY_INTERVALS = max(1, int(os.environ.get("SAVE_EVERY_INTERVALS", "12")))
 
 
+def save_every_intervals(config) -> int:
+    """Scoring intervals between two saves: `neuron.save_every_intervals` when set above 0, else the environment's
+    SAVE_EVERY_INTERVALS (12 by default); never under one."""
+    try:
+        n = int(getattr(getattr(config, "neuron", None), "save_every_intervals", 0) or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return max(1, n) if n > 0 else _SAVE_EVERY_INTERVALS
+
+
+def save_period(self) -> int:
+    """The save period the newest state falls in: its timestamp over the save span, the dial's intervals times the
+    scoring interval. The period is crossed rather than matched, so a state stepping in 12 s blocks saves once a
+    period too."""
+    return int(self.last_state.timestamp) // (save_every_intervals(self.config) * int(self.config.scoring.interval))
+
+
+def largest_structures_line(sizes: dict, total: int, top: int = 8) -> str:
+    """`<total> MB: <key> <MB>, ...` for the `top` largest entries of a save's per-structure byte counts."""
+    mb = lambda b: f"{b / 1e6:.1f} MB"  # noqa: E731
+    biggest = sorted(sizes.items(), key=lambda kv: -kv[1])[:top]
+    return f"{mb(total)}: " + ", ".join(f"{k} {mb(v)}" for k, v in biggest)
+
+
 def saves_on_stop(self: Validator) -> bool:
     """The save on stop is simulation mode's. The exchange validator stops as it did: no wait for a last state and no
     save of its own. Before the engine exists nothing is loaded or accounted, so there is nothing to save."""
@@ -682,7 +724,7 @@ def _snapshot(obj):
     return obj
 
 
-def _stream_pack(packer, write, obj, depth, snapshot=True):
+def _stream_pack(packer, write, obj, depth, snapshot=True, sizes=None):
     """Write msgpack bytes for `obj` via `write(bytes)`, BYTE-IDENTICAL to
     packer.pack(obj) / msgpack.packb(obj, use_bin_type=True).
 
@@ -694,7 +736,9 @@ def _stream_pack(packer, write, obj, depth, snapshot=True):
     for its entire duration) into many small ones with GIL-switch points
     between, so a large state value can't monopolise the GIL during a save.
     At depth 0, or for scalars, packs the object whole, through a _snapshot copy unless `snapshot` is False (an
-    object nothing else writes needs none). Returns bytes written.
+    object nothing else writes needs none). With `sizes` a dict and `obj` a map, each top-level key's bytes (the
+    key's own and its value's) are recorded in it, so a save's log can name what the file is made of. Returns bytes
+    written.
     """
     total = 0
     if depth > 0 and isinstance(obj, dict):
@@ -707,8 +751,10 @@ def _stream_pack(packer, write, obj, depth, snapshot=True):
         for k, v in items:
             chunk = packer.pack(k)
             write(chunk)
-            total += len(chunk)
-            total += _stream_pack(packer, write, v, depth - 1, snapshot)
+            n = len(chunk) + _stream_pack(packer, write, v, depth - 1, snapshot)
+            total += n
+            if sizes is not None:
+                sizes[k] = n
     elif depth > 0 and isinstance(obj, (list, tuple)):
         seq = list(obj)
         chunk = packer.pack_array_header(len(seq))
@@ -747,6 +793,71 @@ def pack_report(data, unshared=frozenset(), depth=None):
         buf.write(packer.pack(k))
         _stream_pack(packer, buf.write, v, depth - 1, snapshot=k not in unshared)
     return buf.getvalue()
+
+
+_STATE_PREFIX = "validator.simulation."
+_TMP_LEFTOVER_AGE_S = 86400
+
+
+def prune_other_run_states(current, now: float | None = None) -> list[Path]:
+    """Remove every other run's simulation validator state but the newest, and old interrupted saves.
+
+    Each run's state is its own file, validator.simulation.<network>.<run>.mp, with its backups beside it
+    (<file>.<marker>), and nothing removed a finished run's files, which accumulate over many runs. The
+    current run's files stay, and so do the newest other run's, the fallback a cold start loads (the startup pick is
+    the most recently modified versioned file). Leftovers of interrupted saves (<file>.tmp) older than a day go.
+    Anything that is not a simulation validator state of the current file's network is left alone: the LOB state,
+    the exchange states, another network's runs, the placeholder name used before a run's id is known.
+    Returns the paths removed.
+    """
+    current = Path(current)
+    if not (current.name.startswith(_STATE_PREFIX) and current.name.endswith(".mp")):
+        return []
+    network = current.name[len(_STATE_PREFIX):].split(".", 1)[0]
+    head = f"{_STATE_PREFIX}{network}."
+    now = time.time() if now is None else now
+    runs: dict[str, list[Path]] = defaultdict(list)
+    stale_tmp: list[Path] = []
+    for path in current.parent.glob(f"{head}*"):
+        name = path.name
+        if name.endswith(".mp.tmp"):
+            try:
+                if now - path.stat().st_mtime > _TMP_LEFTOVER_AGE_S:
+                    stale_tmp.append(path)
+            except OSError:
+                pass
+            continue
+        base, _, marker = name.rpartition(".")
+        if not name.endswith(".mp"):
+            if not (marker.isdigit() and base.endswith(".mp")):
+                continue
+            name = base
+        run = name[len(head):-len(".mp")]
+        if not run or name == current.name:
+            continue
+        runs[name].append(path)
+
+    def newest(paths: list[Path]) -> float:
+        times = []
+        for p in paths:
+            try:
+                times.append(p.stat().st_mtime)
+            except OSError:
+                pass
+        return max(times, default=0.0)
+
+    ordered = sorted(runs, key=lambda n: newest(runs[n]), reverse=True)
+    doomed = [p for n in ordered[1:] for p in runs[n]] + stale_tmp
+    removed = []
+    for path in doomed:
+        try:
+            path.unlink()
+            removed.append(path)
+        except FileNotFoundError:
+            pass
+        except OSError as ex:
+            bt.logging.warning(f"Could not remove {path.name}: {ex}")
+    return removed
 
 
 async def save_state_async(self: Validator) -> bool:
@@ -858,9 +969,9 @@ async def save_state_async(self: Validator) -> bool:
             try:
                 loop = asyncio.get_event_loop()
 
-                def _pack_stream_fsync(path, obj):
+                def _pack_stream_fsync(path, obj, sizes=None):
                     """Stream-pack `obj` straight into `path` (via _stream_pack)
-                    and fsync.
+                    and fsync; `sizes` (a dict) takes the bytes per top-level structure.
 
                     Byte-identical to writing msgpack.packb(obj, use_bin_type=True)
                     — see _stream_pack. Streaming avoids materialising the full
@@ -875,7 +986,7 @@ async def save_state_async(self: Validator) -> bool:
                     """
                     packer = msgpack.Packer(use_bin_type=True)
                     with open(path, 'wb', buffering=1024 * 1024) as f:
-                        total = _stream_pack(packer, f.write, obj, _SAVE_STREAM_DEPTH)
+                        total = _stream_pack(packer, f.write, obj, _SAVE_STREAM_DEPTH, sizes=sizes)
                         f.flush()
                         os.fsync(f.fileno())
                     return total
@@ -930,11 +1041,13 @@ async def save_state_async(self: Validator) -> bool:
                     await wait_for_query_and_receive('serializing validator state')
                     val_start = time.time()
                     val_temp = f"{self.validator_state_file}.tmp.{save_timestamp}"
+                    _val_sizes = {}
                     try:
                         val_total = await loop.run_in_executor(
                             self.save_state_executor,
-                            _pack_stream_fsync, val_temp, _val_data)
+                            _pack_stream_fsync, val_temp, _val_data, _val_sizes)
                         await _replace_unless_superseded(self, val_temp, self.validator_state_file)
+                        bt.logging.info(f"[SAVE] validator state {largest_structures_line(_val_sizes, val_total)}")
                     except Exception as ex:
                         if os.path.exists(val_temp):
                             try:
@@ -1030,6 +1143,13 @@ async def save_state_async(self: Validator) -> bool:
                                 bt.logging.warning(f"Failed to remove {old_backup.name}: {ex}")
                     except Exception as ex:
                         bt.logging.warning(f"Failed to clean old backups: {ex}")
+            try:
+                removed = await asyncio.to_thread(prune_other_run_states, self.validator_state_file)
+                if removed:
+                    bt.logging.info(
+                        f"Removed {len(removed)} file(s) of finished runs' states and old interrupted saves")
+            except Exception as ex:
+                bt.logging.warning(f"Failed to prune finished runs' states: {ex}")
         else:
             self.pagerduty_alert(
                 f"Failed to save state for step {save_step}: {result['error']}",
@@ -1054,6 +1174,21 @@ def seam_ts_or_none(value):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def without_bound_traders(mapping: dict) -> dict:
+    """The uid-keyed mapping without any bound trader's row (ranges.is_bound_trader): a trader is never scored, so a
+    state file that carried one is read without it."""
+    from taos.im.validator.ranges import is_bound_trader
+    out = {}
+    for k, v in (mapping or {}).items():
+        try:
+            if is_bound_trader(int(k)):
+                continue
+        except (TypeError, ValueError):
+            pass
+        out[k] = v
+    return out
+
+
 def schedule_save(self: Validator) -> None:
     """
     Schedules the asynchronous state-saving coroutine on the main event loop.
@@ -1073,7 +1208,7 @@ def schedule_save(self: Validator) -> None:
     # and then writes, and the save's snapshot is the boundary the light fields describe (asked on the state before a
     # boundary, the boundary's score would wait the whole write). The period is crossed rather than matched, so 12 s
     # blocks save once a period too; the first state after a start only records its period
-    period = self.last_state.timestamp // (_SAVE_EVERY_INTERVALS * self.config.scoring.interval)
+    period = save_period(self)
     last = getattr(self, '_last_save_period', None)
     if last is None or period < last:
         self._last_save_period = period
@@ -1435,7 +1570,7 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
             bt.logging.info(f"No {name} in saved state, initializing empty")
             return result
 
-        volume_data = data[name]
+        volume_data = without_bound_traders(data[name])
 
         if volume_data:
             first_key = next(iter(volume_data.keys()))
@@ -1484,11 +1619,11 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     def _load_hist3(name):
         return {int(k1): {int(k2): {int(ts): float(v) for ts, v in (tsd or {}).items()}
                           for k2, tsd in (d2 or {}).items()}
-                for k1, d2 in (validator_state.get(name) or {}).items()}
+                for k1, d2 in without_bound_traders(validator_state.get(name) or {}).items()}
 
     def _load_hist2(name):
         return {int(k): {int(ts): float(v) for ts, v in (tsd or {}).items()}
-                for k, tsd in (validator_state.get(name) or {}).items()}
+                for k, tsd in without_bound_traders(validator_state.get(name) or {}).items()}
 
     def _dd2(sums):
         return defaultdict(lambda: defaultdict(float),
@@ -1508,6 +1643,9 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     # the alternative mark's leg (0.6.5); absent from an older snapshot, so it warms from empty
     self.debeta_mtm_alt_hist = _load_hist3("debeta_mtm_alt_hist")
     self.debeta_invsum_alt_hist = _load_hist3("debeta_invsum_alt_hist")
+    # the close-out mark's leg; absent from an older snapshot, so it warms from empty
+    self.debeta_mtm_co_hist = _load_hist3("debeta_mtm_co_hist")
+    self.debeta_invsum_co_hist = _load_hist3("debeta_invsum_co_hist")
     # the liquidity a maker provides (0.6.5); absent from an older snapshot, so it warms from empty
     self.debeta_maker_buy_notional_hist = _load_hist3("debeta_maker_buy_notional_hist")
     self.debeta_maker_sell_notional_hist = _load_hist3("debeta_maker_sell_notional_hist")
@@ -1526,6 +1664,8 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     self.debeta_drift_hist = _load_hist2("debeta_drift_hist")
     self.debeta_invn_alt_hist = _load_hist2("debeta_invn_alt_hist")
     self.debeta_drift_alt_hist = _load_hist2("debeta_drift_alt_hist")
+    self.debeta_invn_co_hist = _load_hist2("debeta_invn_co_hist")
+    self.debeta_drift_co_hist = _load_hist2("debeta_drift_co_hist")
     self.debeta_conj_farm_hist = _load_hist2("debeta_conj_farm_hist")
     # rebuild running sums from the histories
     self.capture_buy_sums = _dd2(sum_hist_2level(self.debeta_capbuy_hist))
@@ -1564,9 +1704,21 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     })
     self.debeta_pending_inv = {int(b): [(int(r), int(u), float(q)) for r, u, q in rows]
                                for b, rows in (validator_state.get("debeta_pending_inv") or {}).items() if rows}
+    self.debeta_block_hist = {str(k): [[int(c), [int(u) for u in us], float(n)] for c, us, n in rows]
+                              for k, rows in (validator_state.get("debeta_block_hist") or {}).items() if rows}
     self.debeta_plast_alt = {int(b): float(v) for b, v in (validator_state.get("debeta_plast_alt") or {}).items()}
+    self.debeta_plast_co = {int(b): float(v) for b, v in (validator_state.get("debeta_plast_co") or {}).items()}
+    self.debeta_inv_co = defaultdict(lambda: defaultdict(float), {
+        int(b): defaultdict(float, {int(u): float(v) for u, v in (us or {}).items()})
+        for b, us in (validator_state.get("debeta_inv_co") or {}).items()
+    })
+    self.debeta_adj_co = defaultdict(lambda: defaultdict(float), {
+        int(u): defaultdict(float, {int(b): float(v) for b, v in (bs or {}).items()})
+        for u, bs in (validator_state.get("debeta_adj_co") or {}).items()
+    })
     self._debeta_class_vectors = _load_class_vectors(validator_state.get("debeta_class_vectors"))
     self._debeta_young_books = load_young_books(validator_state.get("debeta_young_books"))
+    self._debeta_rule_history = load_rule_history(validator_state.get("debeta_rule_history"))
     _hand = validator_state.get("debeta_handover") or {}
     self._debeta_handover = ({"start": int(_hand.get("start") or 0), "span": int(_hand.get("span") or 0),
                               "carried": _load_class_vectors(_hand.get("carried")),
@@ -1584,6 +1736,10 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     self.debeta_best_size = _dd2(sum_hist_2level(self.debeta_best_size_hist))
     self.debeta_invn_alt = sum_hist_1level(self.debeta_invn_alt_hist)
     self.debeta_drift_alt = sum_hist_1level(self.debeta_drift_alt_hist)
+    self.debeta_mtm_co = _dd2(sum_hist_2level(self.debeta_mtm_co_hist))
+    self.debeta_invsum_co = _dd2(sum_hist_2level(self.debeta_invsum_co_hist))
+    self.debeta_invn_co = sum_hist_1level(self.debeta_invn_co_hist)
+    self.debeta_drift_co = sum_hist_1level(self.debeta_drift_co_hist)
     self.debeta_conj = _dd2(sum_hist_2level(self.debeta_conj_hist))
     self.debeta_conj_farm = defaultdict(float, sum_hist_1level(self.debeta_conj_farm_hist))
     self.debeta_conj_ref = {int(b): (r[0], r[1]) for b, r in (validator_state.get("debeta_conj_ref") or {}).items()}
@@ -1591,6 +1747,8 @@ def _restore_trade_volumes(self, validator_state, book_ids, book_ids_set):
     self.debeta_conj_clock = {"prev": int(_clock["prev"])} if isinstance(_clock.get("prev"), (int, float)) else {}
     self.debeta_pfirst_alt = {}
     self.debeta_mark_state_alt = {}
+    self.debeta_pfirst_co = {}
+    self.debeta_mark_state_co = {}
 
     bt.logging.info("Processing roundtrip volumes...")
     self.roundtrip_volumes = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
@@ -1763,6 +1921,9 @@ def _load_validator_state(self):
             self.step = validator_state["step"]
             self.simulation_timestamp = validator_state.get("simulation_timestamp", 0)
             self.hotkeys = validator_state["hotkeys"]
+            # A start without the chain runs on the saved metagraph: it must describe the same uids as this state.
+            if getattr(self, "chain_offline", False):
+                self.verify_offline_hotkeys(self.hotkeys)
             self.deregistered_uids = list(validator_state.get("deregistered_uids", []))
 
             # Restore rolling request/timeout accumulators (persisted so a restart

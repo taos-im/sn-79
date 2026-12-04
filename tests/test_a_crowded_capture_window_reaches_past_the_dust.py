@@ -7,6 +7,7 @@ put them. Without dust the window is the plain 2W+1 one, and the batch and live 
 from collections import defaultdict
 
 from taos.im.validator.debeta import (
+    DUST_FLOOR_FRAC,
     CAPTURE_REACH_WINDOWS, accumulate_book_capture, centered_mid_floored, flush_capture_state, running_floors,
 )
 
@@ -48,6 +49,12 @@ def _run(seq, batches=None):
     return buy, sell
 
 
+def _weighted(voters, floor):
+    """The rule's reference over given voters: each weighs its size up to the median print the floor names."""
+    ws = [min(float(t["q"]), floor / DUST_FLOOR_FRAC) if floor > 0 else 1.0 for t in voters]
+    return sum(float(t["p"]) * w for t, w in zip(voters, ws)) / sum(ws)
+
+
 def _victim_credit(seq, batches=None):
     buy, _ = _run(seq, batches)
     return buy[VICTIM].get(BOOK, 0.0)
@@ -68,7 +75,8 @@ def test_the_crowded_mid_is_the_mean_of_the_nearest_prints_that_clear_the_floor(
     bgs = [t["Ma"] < 0 or t["Ta"] < 0 for t in seq]
     floors = running_floors(sizes, bgs, MIN_SIZE)
     i = len(left) + 2 * W
-    expected = (sum(t["p"] for t in left[-W:]) + seq[i]["p"] + sum(t["p"] for t in right[:W])) / (2 * W + 1)
+    voters = left[-W:] + [seq[i]] + right[:W]
+    expected = _weighted(voters, floors[i])
     assert abs(centered_mid_floored([t["p"] for t in seq], sizes, floors, W, bgs)[i] - expected) < 1e-9
 
 
@@ -79,7 +87,7 @@ def test_without_dust_the_window_is_the_plain_one():
     mids = centered_mid_floored([t["p"] for t in seq], sizes, floors, W, [True] * len(seq))
     for i in (0, 7, 15, 60, 104, 119):
         lo, hi = max(0, i - W), min(len(seq), i + W + 1)
-        assert abs(mids[i] - sum(t["p"] for t in seq[lo:hi]) / (hi - lo)) < 1e-12
+        assert abs(mids[i] - _weighted(seq[lo:hi], floors[i])) < 1e-12
 
 
 def test_the_live_path_agrees_with_the_batch_path_under_crowding():

@@ -46,6 +46,12 @@ KNOBS = {
     # derived cache: the book-to-class map keyed by the simulation object's identity, rebuilt on first use in
     # whichever process reads it (the ids differ in the child, so a snapshot of it could only be stale)
     "_debeta_class_map_cache",
+    # the state stream's counters (states handed twice, states never seen): main publishes them, the child's copy
+    # is never read, so an INIT restarting it from zero changes nothing
+    "_states_repeated", "_states_skipped",
+    # the fills applied on the last state per uid and book: rebuilt whole at the start of every
+    # update and read only by the parity vectors, so a child starting empty holds the same record one state later
+    "_fills_applied_last",
     # the state's accounting profile (0.6.8): written whole at the end of every update and only logged, so each
     # process keeps its own and nothing reads it as state
     "accounting_profile",

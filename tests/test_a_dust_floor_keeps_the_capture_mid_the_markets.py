@@ -106,7 +106,11 @@ def test_a_real_size_print_between_miners_still_shapes_the_mid():
     b0, s0 = _credit(*_run([clean]))
     b1, s1 = _credit(*_run([big]))
     prices = [float(t["p"]) for t in big]
-    assert abs(centered_mid(prices, W)[40] - _floored(prices, big)[40]) < 1e-9
+    # the 10-lot print at 105 votes with its size up to the median print, so the mid at it sits above the clean
+    # stream's and no further than one median voter can move it
+    clean_mid = _floored([float(t["p"]) for t in clean], clean)[40]
+    big_mid = _floored(prices, big)[40]
+    assert 0.0 < big_mid - clean_mid <= (105.0 - clean_mid) / (2 * W + 1) + 1e-9, (clean_mid, big_mid)
     # a mid pushed up pays the maker's buys more and its sells less, so one side is the measure, not the total
     assert b1 - b0 > 0.05 * b0 and s0 - s1 > 0.05 * s0, "a real-size print must still move capture"
 
@@ -167,7 +171,9 @@ def test_a_window_persisted_before_the_floor_continues_and_its_carried_prints_ar
     accumulate_book_capture(b2, s2, BOOK, clean[half:], W, ts=1_000_000_000, mid_state=old2, min_size=MIN_SIZE)
     flush_capture_state(old2, b2, s2, W, ts=2_000_000_000, force=True)
     cb, cs = _credit(*_run([clean], state={}))
-    assert abs(b2[MAKER][BOOK] - cb) < 1e-6 and abs(s2[MAKER][BOOK] - cs) < 1e-6, "no dust, no transient: identical"
+    # the carried prints have no sizes to weigh (padded inf at floor 0, so each weighs one), so the clean stream too
+    # carries the bounded transient until the carried fills leave
+    assert abs(b2[MAKER][BOOK] - cb) <= 0.15 * cb and abs(s2[MAKER][BOOK] - cs) <= 0.15 * cs, (b2[MAKER][BOOK], cb)
 
 
 def test_the_window_state_round_trips_with_the_floor_inputs():

@@ -87,8 +87,10 @@ void packNotice(
     } else if (msg->type == "RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET"
         || msg->type == "ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET") {
         o.pack_map(13);
+    } else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER") {
+        o.pack_map(10);
     } else if (msg->type == "EVENT_TRADE") {
-        o.pack_map(17);
+        o.pack_map(22);
     } else if (msg->type == "RESPONSE_DISTRIBUTED_CANCEL_ORDERS" 
         || msg->type == "ERROR_RESPONSE_DISTRIBUTED_CANCEL_ORDERS") {
         o.pack_map(5);
@@ -386,6 +388,12 @@ void packNotice(
         o.pack("Tf"s);
         o.pack(subPld->context.fees.taker);
 
+        o.pack("Tfb"s);
+        o.pack(subPld->context.settlement.takerFeeBase);
+
+        o.pack("Tfr"s);
+        o.pack(subPld->context.settlement.takerRefund);
+
         o.pack("Ma"s);
         o.pack(subPld->context.restingAgentId);
 
@@ -395,11 +403,20 @@ void packNotice(
         o.pack("Mf"s);
         o.pack(subPld->context.fees.maker);
 
+        o.pack("Mfb"s);
+        o.pack(subPld->context.settlement.makerFeeBase);
+
+        o.pack("Mfr"s);
+        o.pack(subPld->context.settlement.makerRefund);
+
         o.pack("s"s);
         o.pack(subPld->trade.m_direction);
 
         o.pack("p"s);
         o.pack(subPld->trade.m_price);
+
+        o.pack("qs"s);
+        o.pack(subPld->context.settlement.quoteSettled);
 
         o.pack("q"s);
         o.pack(subPld->trade.m_volume);
@@ -439,7 +456,7 @@ void packNotice(
             o.pack(true);
 
             o.pack("m"s);
-            o.pack(""s);
+            o.pack(subPld->reason);
         }
     }
     else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_CANCEL_ORDERS"
@@ -457,7 +474,7 @@ void packNotice(
 
         o.pack("c"s);
         o.pack_array(reqPld->cancellations.size());
-        for (const auto& cancellation : reqPld->cancellations) {
+        for (size_t entry = 0; const auto& cancellation : reqPld->cancellations) {
             o.pack_map(6);
 
             o.pack("t"s);
@@ -476,7 +493,9 @@ void packNotice(
             o.pack(false);
 
             o.pack("m"s);
-            o.pack(errPld->message);
+            // Each entry's own reason; a response from before it carries the one text for all.
+            o.pack(entry < subPld->reasons.size() ? subPld->reasons[entry] : errPld->message);
+            ++entry;
         }
     }
     // The close-positions book ids are written WITHOUT bookIdOffset: the retired
@@ -573,6 +592,34 @@ void packNotice(
             o.pack("m"s);
             o.pack(""s);
         }
+    }
+    // A refused replace names the order that still rests and the replacement it refused; one that could not be decoded
+    // names neither and carries its reason.
+    else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER") {
+        const auto subPld = detail::typedError<ReplaceOrderErrorResponsePayload>(msg);
+        const auto reqPld = subPld != nullptr ? subPld->requestPayload : nullptr;
+        const auto replacement = reqPld != nullptr ? reqPld->replacement : nullptr;
+
+        o.pack("b"s);
+        if (replacement != nullptr) o.pack(bookIdOffset + replacement->bookId); else o.pack_nil();
+
+        o.pack("o"s);
+        if (reqPld != nullptr) o.pack(reqPld->orderId); else o.pack_nil();
+
+        o.pack("c"s);
+        if (replacement != nullptr) o.pack(replacement->clientOrderId); else o.pack_nil();
+
+        o.pack("s"s);
+        if (replacement != nullptr) o.pack(replacement->direction); else o.pack(0);
+
+        o.pack("q"s);
+        if (replacement != nullptr) o.pack(replacement->volume); else o.pack(0.0);
+
+        o.pack("p"s);
+        if (replacement != nullptr) o.pack(replacement->price); else o.pack(0.0);
+
+        o.pack("m"s);
+        o.pack(subPld != nullptr ? subPld->errorPayload->message : detail::refusalReason(msg));
     }
     else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_RESET_AGENT"
         && detail::typedError<ResetAgentsErrorResponsePayload>(msg) == nullptr) {

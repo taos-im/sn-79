@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <utility>
 #include <taosim/accounting/AccountRegistry.hpp>
 #include "Agent.hpp"
 #include <taosim/accounting/BalanceLogger.hpp>
@@ -138,6 +140,14 @@ public:
 
     void forgetPoolPlacement(TradeID id) noexcept { m_poolPlacements.erase(id); }
 
+    [[nodiscard]] const std::map<TradeID, PoolPlacement>& poolPlacements() const noexcept { return m_poolPlacements; }
+
+    // A placement carried through a checkpoint, for an embedding host.
+    void restorePoolPlacement(TradeID id, PoolPlacement placement)
+    {
+        m_poolPlacements.insert_or_assign(id, std::move(placement));
+    }
+
     [[nodiscard]] auto&& accounts(this auto&& self) noexcept { return self.m_accounts; }
     [[nodiscard]] auto&& books(this auto&& self) noexcept { return self.m_books; }
     [[nodiscard]] auto&& signals(this auto&& self) noexcept { return self.m_signals; }
@@ -186,6 +196,19 @@ public:
     void setCappedPairs(std::vector<std::pair<AgentId, BookId>> pairs);
     [[nodiscard]] const auto& cappedPairs() const noexcept { return m_cappedPairs; }
 
+    // Orders their owners cancelled in full through the distributed path since the last take, as (book, order):
+    // an embedding host takes them when tracking is on.
+    // pendingOwnerCancel answers for the ones not yet taken.
+    [[nodiscard]] std::vector<std::pair<BookId, OrderID>> takeOwnerCancels() noexcept
+    {
+        return std::exchange(m_ownerCancels, {});
+    }
+    void trackOwnerCancels(bool on) noexcept { m_trackOwnerCancels = on; }
+    [[nodiscard]] bool pendingOwnerCancel(BookId bookId, OrderID orderId) const noexcept
+    {
+        return std::ranges::find(m_ownerCancels, std::pair{bookId, orderId}) != m_ownerCancels.end();
+    }
+
 private:
     void handleException();
 
@@ -196,6 +219,7 @@ private:
     void handleDistributedAgentReset(const Message::Ptr&  msg);
     void handleDistributedPlaceMarketOrder(const Message::Ptr&  msg);
     void handleDistributedPlaceLimitOrder(const Message::Ptr&  msg);
+    void handleDistributedReplaceOrder(const Message::Ptr& msg);
     void handleDistributedRetrieveOrders(const Message::Ptr&  msg);
     void handleDistributedCancelOrders(const Message::Ptr&  msg);
     void handleDistributedClosePositions(const Message::Ptr&  msg);
@@ -257,6 +281,8 @@ private:
     std::unique_ptr<taosim::book::BookProcessManager> m_bookProcessManager;
     std::unique_ptr<taosim::matching::ClearingManager> m_clearingManager;
     std::set<std::pair<AgentId, BookId>> m_cappedPairs;
+    std::vector<std::pair<BookId, OrderID>> m_ownerCancels;
+    bool m_trackOwnerCancels{};
     taosim::event::L3RecordContainer m_L3Record;
     uint64_t m_marginCallCounter{};
     taosim::util::SubscriptionRegistry<LocalAgentId> m_localMarketOrderSubscribers;

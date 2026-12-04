@@ -55,6 +55,10 @@ class ExchangeEvent(SimulationEvent):
             # scalars but leaves a container's items as raw dicts. The dispatcher hands those items to
             # the miner's handler one at a time, and a handler reads `cancellation.orderId`, so the items
             # have to be events too.
+            case "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER":
+                return ReplaceRejectionEvent.from_json(json)
+            case "ERDRO":
+                return ReplaceRejectionEvent.model_construct(**json)
             case "RDCO" | "ERDCO":
                 _ev = OrderCancellationsEvent.model_construct(**json)
                 _ev.c = [OrderCancellationEvent.model_construct(**_i) if isinstance(_i, dict) else _i
@@ -225,6 +229,91 @@ class MarketOrderPlacementEvent(OrderPlacementEvent):
     def __str__(self):
         return f"{_placement_verdict(self)} {'BUY ' if self.side == 0 else 'SELL'} MARKET ORDER{' #'+str(self.orderId) if self.orderId else ''}{' ('+str(self.clientOrderId)+')' if self.clientOrderId else ''} FOR {self.quantity}{'' if self.currency==OrderCurrency.ALPHA else ' TAO'} AT {format_timestamp(self.timestamp)} (T={self.timestamp}){' : ' + self.message if not self.success else ''}"
         
+class ReplaceRejectionEvent(ExchangeEvent):
+    """
+    Represents a refused replace (REPLACE_ORDER): the engine moved nothing, so the order named still rests unchanged.
+    A replace that succeeds is told as the cancel of the old order and the placement of the replacement instead.
+
+    Attributes:
+        bookId (int | None): The book the replace named.
+        orderId (int | None): The order the replace named, which still rests.
+        clientOrderId (int | None): The replacement's client-assigned ID.
+        side (int | None): The side the replace named (0=BID, 1=ASK).
+        quantity (float | None): The replacement's size.
+        price (float | None): The replacement's price.
+        message (str): Why it was refused: ORDER_NOT_FOUND (the order is gone or not the sender's), REPLACE_MISMATCH
+            (another book or side), or the replacement's own placement refusal.
+    """
+    y : Literal['ERDRO'] = Field(alias="type", default='ERDRO')
+    b : int | None = Field(alias="bookId", default=None)
+    o : int | None = Field(alias="orderId", default=None)
+    c : int | None = Field(alias="clientOrderId", default=None)
+    s : int | None = Field(alias="side", default=None)
+    q : float | None = Field(alias="quantity", default=None)
+    p : float | None = Field(alias="price", default=None)
+    m : str = Field(alias="message", default="")
+
+    @property
+    def bookId(self) -> int | None:
+        """Readable accessor for wire field ``b``; ``bookId`` is its serialized alias."""
+        return self.b
+
+    @property
+    def orderId(self) -> int | None:
+        """Readable accessor for wire field ``o``; ``orderId`` is its serialized alias."""
+        return self.o
+
+    @property
+    def clientOrderId(self) -> int | None:
+        """Readable accessor for wire field ``c``; ``clientOrderId`` is its serialized alias."""
+        return self.c
+
+    @property
+    def side(self) -> int | None:
+        """Readable accessor for wire field ``s``; ``side`` is its serialized alias."""
+        return self.s
+
+    @property
+    def quantity(self) -> float | None:
+        """Readable accessor for wire field ``q``; ``quantity`` is its serialized alias."""
+        return self.q
+
+    @property
+    def price(self) -> float | None:
+        """Readable accessor for wire field ``p``; ``price`` is its serialized alias."""
+        return self.p
+
+    @property
+    def message(self) -> str:
+        """Readable accessor for wire field ``m``; ``message`` is its serialized alias."""
+        return self.m
+
+    @property
+    def success(self) -> bool:
+        """A refusal: never a success."""
+        return False
+
+    @classmethod
+    def from_json(self, json : dict):
+        """
+        Method to transform the simulator's refusal message to the format required by the state update.
+        """
+        if json['type'] == 'ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER':
+            request = json['payload']['payload']['requestPayload']
+            return ReplaceRejectionEvent.model_construct(
+                type=abbreviate(json['type']), timestamp=json['timestamp'], agentId=json['payload']['agentId'],
+                bookId=request.get('bookId'), orderId=request.get('orderId'),
+                clientOrderId=request.get('clientOrderId'), side=request.get('direction'),
+                quantity=request.get('volume'), price=request.get('price'),
+                message=json['payload']['payload']['errorPayload']['message'],
+            )
+
+    def __str__(self):
+        coid = f" ({self.clientOrderId})" if self.clientOrderId else ""
+        return (f"FAILED TO REPLACE ORDER #{self.orderId}{coid} ON BOOK {self.bookId}, IT STILL RESTS "
+                f"AT {format_timestamp(self.timestamp)} (T={self.timestamp}) : {self.message}")
+
+
 class OrderCancellationEvent(BaseModel):
     """
     Represents cancellation of a single order.

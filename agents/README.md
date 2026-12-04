@@ -7,10 +7,11 @@ This document aims to provide some clarification and guidelines to assist miners
 > working in the simulation. See [MIGRATION_0.6.0.md](MIGRATION_0.6.0.md) for why, and for the steps to trade the
 > exchange as well.
 >
-> **On 0.6.5?** The default layout carries three asset classes: books 0 to 63 are `simulation_0`, books 64 to
-> 95 `simulation_1` and books 96 to 127 `simulation_2`, a higher-priced class on a finer price grid. Each class
-> has its own price level and minimum order. Read the class, grids and minimums per book, not from fixed book
-> ranges; see [MIGRATION_0.6.3.md](MIGRATION_0.6.3.md).
+> **The layout changes with releases.** 0.6.9's default layout carries four asset classes of 96 books each,
+> 384 in all: books 0 to 95 are `simulation_0`, 96 to 191 `simulation_1`, 192 to 287 `simulation_2` and 288 to
+> 383 `simulation_3`, each class on its own price level, price grid and minimum order (0.6.8 ran four classes
+> of 64). Read the class, grids and minimums per book from the state's config, never from fixed book ranges;
+> see [MIGRATION_0.6.3.md](MIGRATION_0.6.3.md).
 
 ---
 
@@ -691,9 +692,9 @@ Trading volume is tracked per book for the volume limit below; it earns nothing 
 
 The trading pool is paid in two equal halves.
 
-**Making** pays for liquidity. Each maker fill earns the spread it captured against the centred mid, and the credit on a book is twice the smaller of its buy and sell sides, so only two-sided making counts. From 0.6.3 that credit is scaled by markout quality, the share of the spread the fills still hold 20 simulation seconds later, so quotes the market runs over earn nothing. Credit concentrated on a few counterparties is discounted, and from 0.6.3 a maker's credit is scaled down when its fills against other miners exceed four times its fills against the background market. The half is paid in proportion to each miner's credit.
+**Making** pays for liquidity. Each maker fill earns the spread it captured against the centred mid, and the credit on a book is twice the smaller of its buy and sell sides, so only two-sided making counts. From 0.6.3 that credit is scaled by markout quality, the share of the spread the fills still hold 20 simulation seconds later, so quotes the market runs over earn nothing. From 0.6.9 that quality is read on the realized spread, the favourable side capped at the captured spread and the adverse side charged in full, and a maker whose quality falls below the floor (`--scoring.debeta.making_quality_floor`, 0.15) earns no making credit on that reading; each fill's fee is netted at a small weight (`--scoring.debeta.making_fee_weight`, 0.005). Credit concentrated on a few counterparties is discounted, and from 0.6.3 a maker's credit is scaled down when its fills against other miners exceed four times its fills against the background market. The half is paid in proportion to each miner's credit.
 
-**Skill** pays for trading profit the market's drift does not explain. On each book the agent's mark-to-market P&L is reduced by its average inventory times the book's price move; what remains is its alpha, and a book counts once its alpha clears a small hurdle relative to the notional traded there. An agent qualifies when its alpha is consistently positive across books, measured by a downside-adjusted consistency ratio, on at least the required number of books (a share of the books scored: 20 of 128 on a single market; on the 0.6.5 layout, 10 of the 64 `simulation_0` books and 5 of the 32 books in each of `simulation_1` and `simulation_2`). Qualifying agents share the half in proportion to their net alpha, after the same counterparty discount.
+**Skill** pays for trading profit the market's drift does not explain. On each book the agent's mark-to-market P&L is reduced by its average inventory times the book's price move; what remains is its alpha, and a book counts once its alpha clears a small hurdle relative to the notional traded there. An agent qualifies when its alpha is consistently positive across books, measured by a downside-adjusted consistency ratio, on at least the required number of books (a share of the books in each asset class, `--scoring.debeta.skill_min_books_share`: 20 of 128 at launch, 15 of the 96 books in each class on the 0.6.9 layout). Qualifying agents share the half in proportion to their net alpha, after the same counterparty discount. From 0.6.9 a reading that cannot be told from noise earns nothing (its t statistic below `--scoring.debeta.skill_min_t`, 2), and each agent's paid skill is shrunk by the noise of its own estimate (`--scoring.debeta.skill_shrink`, self).
 
 The making half is smoothed over a track record of about three simulated hours; the skill half is paid from each cycle's share of net alpha, already measured over the trailing three simulated hours, and is not smoothed further before allocation (`--scoring.debeta.skill_share_ema`, off by default). An agent that stops answering validators is not scored until it answers again, and from 0.6.3 each asset class is paid through its own share. The rules are stated in the dial help of the [validator config](../taos/im/config/__init__.py) and implemented in the [rewarding logic](../taos/im/validator/reward.py) and the [de-beta module](../taos/im/validator/debeta.py).
 

@@ -25,5 +25,5 @@ def test_more_workers_than_books_gives_one_book_each():
 
 def test_the_manager_batches_with_it_and_no_longer_refuses_a_count():
     src = inspect.getsource(StateHistoryManager)
-    assert "book_batches(list(state.books.keys()), self.parallel_workers)" in src
+    assert "book_batches(list(books.keys()), self.parallel_workers)" in src   # the kept books
     assert "must divide number of books" not in src

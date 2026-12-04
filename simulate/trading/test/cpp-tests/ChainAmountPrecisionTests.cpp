@@ -22,8 +22,10 @@
  * these tests assert that separation directly so a future change cannot quietly couple them.
  */
 #include <taosim/decimal/decimal.hpp>
+#include <taosim/decimal/serialization/decimal.hpp>
 
 #include <gtest/gtest.h>
+#include <msgpack.hpp>
 
 //-------------------------------------------------------------------------
 

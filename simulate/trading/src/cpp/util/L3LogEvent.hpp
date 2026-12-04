@@ -28,6 +28,7 @@ struct L3LogEvent
         TradeWithLogContext,
         CancellationWithLogContext,
         AgentResetLogContext> item;
+    // Same width as ExchangeSignals::eventCounter, which mints it.
     uint64_t id;
 };
 

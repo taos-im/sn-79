@@ -25,6 +25,7 @@ add_executable(taosim-tests
     QuoteSharingTests.cpp
     SpecialOrderTypeTests.cpp
     SLTPContainerTests.cpp
+    SLTPCloseDrainsItsFiredSlotTests.cpp
     QuoteBasedOrderTests.cpp
     LoanSettlementTests.cpp
     L3FmtTests.cpp
@@ -48,6 +49,7 @@ add_executable(taosim-tests
     MultiAssetSeedTests.cpp
     LifecycleNoticeTests.cpp
     ValidatorQueuePairingTests.cpp
+    ValidatorAnswerStateTests.cpp
     InstructionDelayBoundTests.cpp
     CappedPairsTests.cpp
     RunDirSelectionTests.cpp
@@ -81,5 +83,6 @@ target_link_libraries(taosim-tests
         taosim_tests::common
         taosim::simulator
 )
+
 
 add_test(Tests taosim-tests)

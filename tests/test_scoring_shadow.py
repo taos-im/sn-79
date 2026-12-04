@@ -655,18 +655,21 @@ def test_child_save_validator_state_roundtrip(tmp_path):
         "debeta_capbuy_hist", "debeta_capsell_hist", "debeta_realbuy_hist", "debeta_realsell_hist", "debeta_mtm_hist", "debeta_invsum_hist",
         "debeta_cp_hist", "debeta_heldn_hist", "debeta_heldinv_hist", "debeta_helddrift_hist", "debeta_notional_hist",
         # the alternative mark's leg and the liquidity a maker provides (0.6.5)
-        "debeta_mtm_alt_hist", "debeta_invsum_alt_hist",
+        "debeta_mtm_alt_hist", "debeta_invsum_alt_hist", "debeta_mtm_co_hist", "debeta_invsum_co_hist",
         "debeta_maker_buy_notional_hist", "debeta_maker_sell_notional_hist", "debeta_at_best_hist", "debeta_best_size_hist",
         "debeta_conj_hist",  # the conjunction (0.6.6)
         "debeta_captkbuy_hist", "debeta_captksell_hist",  # the captured pair's taker legs (0.6.6)
         "debeta_cpc_hist",  # the per-asset-class counterparty rows (0.6.3), after the pooled histories
         "debeta_invn_hist", "debeta_drift_hist", "debeta_invn_alt_hist", "debeta_drift_alt_hist", "debeta_conj_farm_hist",
+        "debeta_invn_co_hist", "debeta_drift_co_hist",
         "debeta_msg_hist", "debeta_fill_hist", "debeta_dusttake_hist", "debeta_dustmake_hist",
-        "debeta_inv", "debeta_pending_inv", "debeta_plast",
+        "debeta_inv", "debeta_pending_inv", "debeta_block_hist", "debeta_plast",
         "debeta_inv_alt", "debeta_plast_alt",
+        "debeta_inv_co", "debeta_plast_co", "debeta_adj_co",  # the close-out mark's leg
         "debeta_conj_ref", "debeta_conj_clock",  # the conjunction's references and clock (0.6.6)
         "debeta_class_vectors", "debeta_handover",  # the run-boundary handover (0.6.6)
         "debeta_young_books",  # the books a layout change added and when (0.6.7)
+        "debeta_rule_history",  # the skill persistence windows (scoring.debeta.skill_persist_windows)
         "miner_stats",
         "miner_presence",
         "layout",  # the layout the records are scored on (0.6.7)

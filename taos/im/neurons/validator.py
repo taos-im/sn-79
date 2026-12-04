@@ -36,6 +36,7 @@ if __name__ != "__mp_main__":
     import traceback
     import msgspec
     import asyncio
+    from types import SimpleNamespace
     import posix_ipc
     import mmap
     import msgpack
@@ -360,13 +361,13 @@ if __name__ != "__mp_main__":
         except Exception as _exc:
             bt.logging.warning(f"_push_fill_notifications: setup failed: {_exc!r}")
 
-    async def _push_mvtrx(payload: dict, url: str) -> None:
-        """Delegate to the optional data-service push module when present."""
+    async def _push_mvtrx(payload: dict, url: str, headers: dict | None = None):
+        """Delegate to the optional data-service push module when present; the service's answer, or None."""
         try:
             from taos.im.validator.mvtrx_push import push as _push
         except ImportError:
-            return
-        await _push(payload, url)
+            return None
+        return await _push(payload, url, headers=headers)
 
     # A DETACHED PUSH THAT NOTHING HOLDS CAN BE COLLECTED BEFORE IT SENDS.
     #
@@ -983,7 +984,13 @@ if __name__ != "__mp_main__":
             )
 
             # Initialize subnet info and other basic validator/simulation properties
-            self.subnet_info = self.subtensor.get_metagraph_info(self.config.netuid)
+            if self.chain_offline:
+                # Started without the chain: the subnet's size saved with the metagraph (its n when an older cache
+                # carries none, which is the size only of a full subnet).
+                self.subnet_info = SimpleNamespace(
+                    max_uids=int(getattr(self, "cached_max_uids", None) or self.metagraph.n))
+            else:
+                self.subnet_info = self.subtensor.get_metagraph_info(self.config.netuid)
 
             self.benchmark_agents = []
             self.benchmark_start_uid = self.subnet_info.max_uids
@@ -1059,10 +1066,13 @@ if __name__ != "__mp_main__":
             bt.logging.info(f"Reward executor assigned to cores: {self.reward_cores}")
             self.save_state_executor = ThreadPoolExecutor(max_workers=1)
             self.maintenance_executor = ThreadPoolExecutor(max_workers=1)
-            self.maintenance_subtensor = bt.Subtensor(self.config.subtensor.chain_endpoint)
-            # sync() (hence should_set_weights + set_weights) runs against
-            # maintenance_subtensor, so its rate-limit read must be mechid-aware too.
-            self._patch_blocks_since_last_update(self.maintenance_subtensor)
+            # Started without the chain: the maintenance connection is made when the chain answers again.
+            self.maintenance_subtensor = None
+            if not self.chain_offline:
+                self.maintenance_subtensor = bt.Subtensor(self.config.subtensor.chain_endpoint)
+                # sync() (hence should_set_weights + set_weights) runs against
+                # maintenance_subtensor, so its rate-limit read must be mechid-aware too.
+                self._patch_blocks_since_last_update(self.maintenance_subtensor)
 
             # Metagraph sync worker: the resync's substrate scale-decode is a
             # 3-5s GIL burst that stalls whichever round it overlaps — do the
@@ -1077,7 +1087,7 @@ if __name__ != "__mp_main__":
                 try:
                     from taos.im.validator.metagraph_worker import MetagraphSyncWorker
                     self._mg_worker = MetagraphSyncWorker(
-                        self.subtensor.chain_endpoint, self.config.netuid, cores=_leftover,
+                        self.config.subtensor.chain_endpoint, self.config.netuid, cores=_leftover,
                         mechid=getattr(self.metagraph, "mechid", 0),
                     )
                     self._mg_worker.start()
@@ -1959,9 +1969,17 @@ if __name__ != "__mp_main__":
                 )
                 if do_sync:
                     bt.logging.info(f"Synchronized ({time.time()-start:.4f}s)")
+                    if getattr(self, "_sync_failing", False) and not self.chain_offline:
+                        self._sync_failing = False
+                        # The resolve is a blocking HTTP call: off the event loop.
+                        await loop.run_in_executor(
+                            self.maintenance_executor, self.resolve_chain_page, self._sync_dedup_key())
 
             except Exception as ex:
-                self.pagerduty_alert(f"Failed to sync: {ex}", details={"trace": traceback.format_exc()})
+                # One incident per run of failed syncs: each failure updates it, the first sync after them resolves it.
+                self._sync_failing = True
+                self.pagerduty_alert(f"Failed to sync: {ex}", details={"trace": traceback.format_exc()},
+                                     dedup_key=self._sync_dedup_key())
             finally:
                 self.maintaining = False
 
@@ -2101,6 +2119,20 @@ if __name__ != "__mp_main__":
             Returns:
                 None
             """
+            if do_sync and self.chain_offline:
+                # Offline since the start: one attempt at both connections; online only when both answer, so a
+                # flapping chain cannot leave the maintenance connection missing.
+                ok, maintenance = self.reconnect_chain(
+                    make_extra=lambda: bt.Subtensor(self.config.subtensor.chain_endpoint))
+                if ok:
+                    self.maintenance_subtensor = maintenance
+                    self._patch_blocks_since_last_update(maintenance)
+                else:
+                    do_sync = False
+            if do_sync and self.maintenance_subtensor is None:
+                # Lost since: rebuilt here, and a failure surfaces as a failed sync.
+                self.maintenance_subtensor = bt.Subtensor(self.config.subtensor.chain_endpoint)
+                self._patch_blocks_since_last_update(self.maintenance_subtensor)
             if do_sync:
                 # Use a dedicated subtensor connection so this thread doesn't
                 # share a websocket with the chain data provider running concurrently.
@@ -2243,6 +2275,7 @@ if __name__ != "__mp_main__":
                     'RDPOL', 'ERDPOL', 'RESPONSE_DISTRIBUTED_PLACE_ORDER_LIMIT', 'ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_LIMIT',
                     'RDPOM', 'ERDPOM', 'RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET', 'ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET',
                     'RDCO', 'ERDCO', 'RESPONSE_DISTRIBUTED_CANCEL_ORDERS', 'ERROR_RESPONSE_DISTRIBUTED_CANCEL_ORDERS',
+                    'ERDRO', 'ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER',
                 })
                 by_book: dict = {}
                 for n in notices:
@@ -2292,6 +2325,7 @@ if __name__ != "__mp_main__":
             bt.logging.debug("Assembling final data structure...")
             final_start = time.time()
 
+            from taos.im.validator.forward import admission_drops_payload
             _dcfg = getattr(self.config.scoring, 'debeta', None)
             data = {
                 'metagraph_data': metagraph_data,
@@ -2324,6 +2358,8 @@ if __name__ != "__mp_main__":
                 'last_state': minimal_state,
                 'simulation_timestamp': self.simulation_timestamp,
                 'step': self.step,
+                # this round's instructions dropped at admission, with their reasons
+                'admission_drops': admission_drops_payload(self),
                 'step_rates': list(self.step_rates[-100:]),
                 'round_gaps': list(self.round_gaps[-100:]),
                 'query_waits': list(self.query_waits[-100:]),
@@ -2431,6 +2467,7 @@ if __name__ != "__mp_main__":
                         'debeta_skill_min_books_share': debeta_dial(_dcfg, 'skill_min_books_share'),
                         'debeta_skill_hurdle_bps': debeta_dial(_dcfg, 'skill_hurdle_bps'),
                         'debeta_making_fee_weight': float(debeta_dial(_dcfg, 'making_fee_weight')),
+                        'debeta_skill_fee_weight': float(debeta_dial(_dcfg, 'skill_fee_weight')),
                         'debeta_capture_market_votes': int(debeta_dial(_dcfg, 'capture_market_votes')),
                         'debeta_skill_share_ema': int(debeta_dial(_dcfg, 'skill_share_ema')),
                         # 0.6.6: the skill leg's mark and the alternative published beside it
@@ -2441,10 +2478,11 @@ if __name__ != "__mp_main__":
                         'debeta_fill_charge': str(debeta_dial(_dcfg, 'fill_charge')),
                         'debeta_seam_split': int(debeta_dial(_dcfg, 'seam_split')),
                         'debeta_charge_ref': str(debeta_dial(_dcfg, 'charge_ref')),
-                        # the synchronous-block rule's bar and window, so the board shows the rule on
+                        # the synchronous-block rule's bar and window, published as gauges
                         'debeta_block_min_uids': int(debeta_dial(_dcfg, 'block_min_uids') or 0),
                         'debeta_block_min_notional': float(debeta_dial(_dcfg, 'block_min_notional') or 0.0),
                         'debeta_block_impact_window_s': float(debeta_dial(_dcfg, 'block_impact_window_s') or 0.0),
+                        'venue_share': float(getattr(self.config.scoring, 'venue_share', 0.0) or 0.0),
                         # 0.6.6: the conjunction's band per class and its size gate
                         'debeta_conjunction_bounds': str(debeta_dial(_dcfg, 'conjunction_bounds')),
                         'debeta_conjunction_min_size_frac': float(debeta_dial(_dcfg, 'conjunction_min_size_frac')),
@@ -2714,9 +2752,9 @@ if __name__ != "__mp_main__":
                                 # in-process until restart (see ScoringShadow.suspend).
                                 pass
                             elif not _shadow.initialized:
-                                await asyncio.get_event_loop().run_in_executor(
-                                    None, lambda: _shadow.send_init(self).result()
-                                )
+                                # the lock is held only while the INIT pickles the structures; their send follows
+                                # on the shadow's executor, ahead of every later state's frames
+                                await asyncio.wrap_future(_shadow.send_init(self).pickled)
                             elif timestamp % _shadow.parity_ns == 0:
                                 _shadow.record_main_digest(timestamp, (self._shadow_digest_fn(self), self._shadow_pnl_vec_fn(self)))
                         if timestamp % self.config.scoring.interval != 0:
@@ -2829,6 +2867,14 @@ if __name__ != "__mp_main__":
                                     f"(skipped period {_sched.deferrals}; runs regardless after "
                                     f"{_sched.skips_before_force} more skip(s))"
                                 )
+
+                        if adopted is None and getattr(self, '_cleanup_done', False):
+                            # Scoring in process takes tens of seconds at a large state, under the lock the stop save needs
+                            # within its budget: a stopping validator leaves this interval to the restart.
+                            bt.logging.warning(
+                                f"[SCORING-PROC] no score at ts={timestamp} during the stop: not scored in process; "
+                                f"the scores carry to the restart")
+                            return
 
                         if adopted is None or _verify:
                             # Verify must compute with EXACTLY the inputs the child
@@ -3018,20 +3064,48 @@ if __name__ != "__mp_main__":
             # ('xo') so the data service can flip its order store to OPEN.
             # NB 'o' on RDPOL/RDPOM is the ENGINE orderId (protocol alias) —
             # never overload it; the UUID always travels as 'xo'.
+            from taos.im.validator import client_order_ids
+
             _cloid_map = getattr(self.engine, '_ext_cloid_to_uuid', None) or {}
             _engoid_map = getattr(self.engine, '_ext_engineoid_to_uuid', None)
+            _client_ids = getattr(self.engine, '_client_id_by_uuid', None) or {}
             if _cloid_map and _engoid_map is not None:
                 for _uid_str, _evs in (getattr(state, 'notices', {}) or {}).items():
                     for _ev in (_evs or []):
                         if not isinstance(_ev, dict):
                             continue
-                        if (_ev.get("y") or _ev.get("type")) not in ("RDPOL", "RDPOM"):
+                        _ev_y = _ev.get("y") or _ev.get("type")
+                        if _ev_y in ("ERDPOL", "ERDPOM", "ERDRO"):
+                            # a refused interface or API order names the trader's own id
+                            try:
+                                _cid = client_order_ids.lookup(_client_ids, _cloid_map.get(int(_ev.get("c") or 0)))
+                            except (TypeError, ValueError):
+                                _cid = None
+                            if _cid is not None:
+                                _ev["xc"] = _cid
+                            continue
+                        if _ev_y in ("RDCO", "ERDCO"):
+                            # a cancel names its orders by engine id: an interface order's entries carry its UUID and
+                            # the trader's own id, as in exchange mode
+                            for _ent in (_ev.get("c") or []):
+                                if not isinstance(_ent, dict):
+                                    continue
+                                try:
+                                    _ent_xo = _engoid_map.get(int(_ent.get("o")))
+                                except (TypeError, ValueError):
+                                    _ent_xo = None
+                                if _ent_xo:
+                                    _ent["xo"] = _ent_xo
+                                    client_order_ids.stamp(_ent, _client_ids)
+                            continue
+                        if _ev_y not in ("RDPOL", "RDPOM"):
                             continue
                         try:
                             _uuid = _cloid_map.get(int(_ev.get("c") or 0))
                             if not _uuid:
                                 continue
                             _ev["xo"] = _uuid
+                            client_order_ids.stamp(_ev, _client_ids)
                             _eng_oid = _ev.get("o")
                             if _eng_oid is not None:
                                 _engoid_map[int(_eng_oid)] = _uuid
@@ -3099,7 +3173,10 @@ if __name__ != "__mp_main__":
                                 "taker_fee":        _ev.get("Tf"),
                                 "maker_fee":        _ev.get("Mf"),
                             })
-                    elif _ev_type in ("ERDPOL", "ERDPOM"):
+                            _fill_xc = client_order_ids.lookup(_client_ids, _xo)
+                            if _fill_xc is not None:
+                                _sim_fills[-1]["xc"] = _fill_xc
+                    elif _ev_type in ("ERDPOL", "ERDPOM", "ERDRO"):
                         _agent_uid = _ev.get("a") if _ev.get("a") is not None else _ev.get("agentId")
                         if _agent_uid is None:
                             continue
@@ -3114,6 +3191,7 @@ if __name__ != "__mp_main__":
                             "side":   int(_ev.get("s") if _ev.get("s") is not None else _ev.get("side", 0)),
                             "qty":    float(_ev.get("q") or _ev.get("quantity") or 0),
                             "price":  float(_ev.get("p") or _ev.get("price") or 0),
+                            **({"xc": _ev["xc"]} if _ev.get("xc") is not None else {}),
                         })
             _sim_open_orders: dict = {}
             _sim_orders_detail: dict = {}
@@ -3169,9 +3247,14 @@ if __name__ != "__mp_main__":
             if hasattr(self.engine, '_sltp_changed'):
                 self.engine._sltp_changed = False
             _sim_network = getattr(getattr(self.config, 'simulation', None), 'network', None)
+            from taos.im.validator.book_layout import push_layout
+            _sim_layout = push_layout(getattr(self, 'simulation', None))
             return {
                 "mode":                "simulation",
                 "simulation_id":       getattr(self.simulation, 'simulation_id', None),
+                # The run's asset classes and their books, on every push (the terminal's class selector); none
+                # where the config has no classes.
+                **({"layout": _sim_layout} if _sim_layout else {}),
                 # The network is declared only when --simulation.network is set, as the launcher's
                 # NETWORK; unset, the payload carries no network key.
                 **({"network": _sim_network} if _sim_network else {}),
@@ -3312,6 +3395,11 @@ if __name__ != "__mp_main__":
             _reward, the placement counts and, in simulation, the GenTRX push. Once per state: from on_query_sent in
             simulation, in the miners' wait; after the forward when the query was not sent, before the reward is
             scheduled; before the forward for the exchange engine, whose settled fills join the notices there."""
+            # a debug line per state, before the once-per-state gate, so a state the counting never reads can be
+            # named against the query's own lines
+            bt.logging.debug(f"[PRE-REQUEST] ts={getattr(state, 'timestamp', None)} "
+                             f"done={bool(getattr(state, '_pre_request_done', False))} "
+                             f"uids={len(getattr(state, 'notices', None) or {})}")
             if getattr(state, '_pre_request_done', False):
                 return
             state._pre_request_done = True
@@ -3360,6 +3448,20 @@ if __name__ != "__mp_main__":
             blocking _reward and causing "waiting for rewarding to catch up"
             (5+ pending tasks blocking queries).
             """
+            # THE ACCOUNT CHAIN, BEHIND THE push_deltas LEVER (delta_push.py). The ticket and the entries changed
+            # since the last push are taken here, before the build, in the order the states arrived, so the pushes
+            # go out in that order; off, the chain is dropped and every push carries every account.
+            from taos.im.validator import levers, delta_push
+            chain = order = ticket = None
+            if levers.enabled("push_deltas"):
+                if getattr(self, '_accounts_chain', None) is None:
+                    self._accounts_chain = delta_push.AccountsChain()
+                    self._push_order = delta_push.PushOrder()
+                chain, order = self._accounts_chain, self._push_order
+                ticket = order.ticket()
+                keys = chain.take_keys()
+            else:
+                self._accounts_chain = None
             try:
                 loop = asyncio.get_event_loop()
                 payload = await loop.run_in_executor(
@@ -3367,9 +3469,18 @@ if __name__ != "__mp_main__":
                     self._build_sim_push_payload,
                     state,
                 )
-                await _push_mvtrx(payload, url=url)
+                if chain is None:
+                    await _push_mvtrx(payload, url=url)
+                else:
+                    _ticket, ticket = ticket, None
+                    await delta_push.push_in_order(
+                        chain, order, _ticket, keys, payload, url, _push_mvtrx,
+                        deregistered=set(getattr(self, 'deregistered_uids', ()) or ()))
             except Exception as _exc:
                 bt.logging.warning(f"_push_sim_state_bg failed: {_exc}")
+            finally:
+                if ticket is not None:
+                    order.done(ticket)
 
         async def handle_state(self, state: NormalizedState, receive_start: float) -> dict:
             """
@@ -3759,6 +3870,9 @@ if __name__ != "__mp_main__":
                 "swap_wallets":        getattr(self, 'swap_wallets_published', {}) or {},
                     "sltp_triggers":       _live_triggers,
                     "exchange_constraints": _exch_constraints,
+                    # the per-uid shares of this exchange validator's own weights with their round, block and
+                    # time, for the simulation validator's combine; None in observe mode
+                    "venue_scores":        venue_payload_for(self),
                     # Per-agent scoring maps (score, kappa, volume, pnl, per-book
                     # vol/fee/pnl) so the exchange agent_snapshots row is populated
                     # like the sim one — from RECONCILED accumulators (see helper).
@@ -4218,6 +4332,11 @@ if __name__ != "__mp_main__":
                     bt.logging.error(f"Unrecognized notification : {message}")
                 else:
                     notices.append(notice)
+            # the simulation's price band, counted on what reaches miners; never in the forward's way
+            try:
+                price_band.count_notices(getattr(self, 'engine', None), notices)
+            except Exception:
+                bt.logging.debug("price band notice count failed", exc_info=True)
             await notify(self, notices)
             if ended:
                 self.engine.on_end()
@@ -4284,6 +4403,7 @@ if __name__ != "__mp_main__":
         cleanup_ipc, cleanup_executors, cleanup_event_loop, cleanup
     )
     from taos.im.validator.ingest_payload import agent_scoring_maps
+    from taos.im.validator.venue_scores import venue_payload_for
 from taos.im.validator.persistence import (
         load_state, build_validator_state,
         snapshot_inventory_history, snapshot_realized_pnl_history,

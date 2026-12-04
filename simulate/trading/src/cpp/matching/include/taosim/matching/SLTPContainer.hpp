@@ -100,6 +100,10 @@ struct Slot
     std::multimap<decimal_t, SLTPEntry>::iterator slIter;
     std::multimap<decimal_t, SLTPEntry>::iterator tpIter;
     decimal_t volume;
+    // The order whose fill opened the slot, and whether one of its triggers has fired: the fired
+    // slot's close drains it, not the oldest slot of the FIFO, which may still be live.
+    OrderID originatingOrderId{};
+    bool fired{false};
 };
 
 //-------------------------------------------------------------------------
@@ -174,6 +178,9 @@ public:
         OrderDirection side{OrderDirection::BUY};
         decimal_t fillPrice;
         decimal_t filledVolume;
+        // For a stop-loss or take-profit close, the position order it was spawned for: the close
+        // drains that order's fired slot before anything else in the FIFO.
+        std::optional<OrderID> closes{};
     };
 
     void resize(size_t bookCount);

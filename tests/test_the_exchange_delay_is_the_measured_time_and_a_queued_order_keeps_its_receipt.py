@@ -96,7 +96,7 @@ def test_the_drain_stamps_each_queued_order_from_the_previous_open_and_strips_th
                           {"agentId": 8, "type": "CANCEL_ORDERS", "payload": {"bookId": 0}},
                           {"agentId": 9, "type": "PLACE_ORDER_LIMIT", "payload": {"bookId": 0}, "receivedNs": 999 * S}]
     out = e._drain_external_orders()
-    assert [o["delay"] for o in out] == [4 * S, 0, 0]
+    assert [o["delay"] for o in out] == [4 * S, 10 * S, 10 * S], "a stamp 4 s after the open; no stamp and a stamp before every kept open: the back of the round"
     assert all("receivedNs" not in o for o in out), "the stamp is not sent to the engine"
     assert e._external_buffer == []
 
@@ -154,12 +154,12 @@ def test_the_drain_counts_what_it_handed_over_for_the_gauges(monkeypatch):
     monkeypatch.setattr(D, "max_instruction_delay_ns", lambda config: 600 * S)
     e = _engine(validator=_validator())
     e._drain_external_orders()
-    assert e.queued_order_counts == {"drained": 0, "unstamped": 0, "late": 0, "delay_max_ns": 0}
+    assert e.queued_order_counts == {"drained": 0, "unstamped": 0, "late": 0, "restamped": 0, "delay_max_ns": 0}
     e._external_buffer = [{"agentId": 7, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 3007 * S},
                           {"agentId": 8, "type": "CANCEL_ORDERS", "payload": {}},
                           {"agentId": 9, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 3002 * S}]
     e._drain_external_orders()
-    assert e.queued_order_counts == {"drained": 3, "unstamped": 1, "late": 0, "delay_max_ns": 7 * S}
+    assert e.queued_order_counts == {"drained": 3, "unstamped": 1, "late": 0, "restamped": 1, "delay_max_ns": 10 * S}, "the unstamped cancel is re-stamped at this open, the back"
 
 
 def test_a_receipt_the_poller_buffered_after_its_drain_keeps_its_phase_in_the_round_it_arrived_in(monkeypatch):
@@ -176,6 +176,28 @@ def test_a_receipt_the_poller_buffered_after_its_drain_keeps_its_phase_in_the_ro
     out = e._drain_external_orders()   # opens at 112 s
     assert out[0]["delay"] == 5 * S + 500_000_000, "received in the round that opened at 100 s: its phase there, not 0"
     assert out[1]["delay"] == 3 * S, "received in the round that opened at 106 s: its phase there"
-    assert out[2]["delay"] == 0, "older than every kept open: at the open"
-    assert e.queued_order_counts == {"drained": 3, "unstamped": 0, "late": 2, "delay_max_ns": 5 * S + 500_000_000}
+    assert out[2]["delay"] == 6 * S, "older than every kept open: re-stamped at this open, the back of the round, never the head"
+    assert e.queued_order_counts == {"drained": 3, "unstamped": 0, "late": 2, "restamped": 1, "delay_max_ns": 6 * S}
     assert list(e._round_opens) == [100 * S, 106 * S, 112 * S]
+
+
+def test_a_receipt_the_drain_cannot_trust_is_restamped_at_the_back_of_the_round_never_the_head(monkeypatch):
+    """An untrusted receipt stamp (a time before the round's open, a non-number or a time in the future) is re-stamped
+    at the back of the round: at the poller's fetch time inside the round, else at this open."""
+    import time as _t
+    clock = iter([100 * S, 110 * S])
+    monkeypatch.setattr(_t, "time_ns", lambda: next(clock))
+    monkeypatch.setattr(D, "max_instruction_delay_ns", lambda config: 600 * S)
+    e = _engine(validator=_validator())
+    e._drain_external_orders()   # opens at 100 s
+    e._external_buffer = [{"agentId": 1, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 1, "_fetchedNs": 107 * S},
+                          {"agentId": 2, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": "soon", "_fetchedNs": 108 * S},
+                          {"agentId": 3, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 500 * S, "_fetchedNs": 109 * S},
+                          {"agentId": 4, "type": "PLACE_ORDER_LIMIT", "payload": {}, "_fetchedNs": 50 * S},
+                          {"agentId": 5, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 103 * S, "_fetchedNs": 104 * S}]
+    out = e._drain_external_orders()   # opens at 110 s
+    assert [o["delay"] for o in out[:3]] == [7 * S, 8 * S, 9 * S], "forged, malformed and future stamps: the fetch time, inside the round"
+    assert out[3]["delay"] == 10 * S, "no stamp and a fetch time outside the round: this open, the back"
+    assert out[4]["delay"] == 3 * S, "a receipt inside the round keeps its phase"
+    assert all("_fetchedNs" not in o and "receivedNs" not in o for o in out)
+    assert e.queued_order_counts["restamped"] == 4 and e.queued_order_counts["unstamped"] == 1

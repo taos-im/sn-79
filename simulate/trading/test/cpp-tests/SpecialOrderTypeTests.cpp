@@ -1062,3 +1062,161 @@ TEST(InstructionLogUnderTheBand, WithTheBandOffATakingBuyIsLoggedAsBefore)
     EXPECT_TRUE(t.wasLogged(order->id()));
 }
 
+
+//-------------------------------------------------------------------------
+// Market order slippage bound
+//-------------------------------------------------------------------------
+
+TEST(MarketSlippageTest, SellFloorIsRoundedUpToTheTick)
+{
+    // A market sell with max_slippage s fills only down to best_bid * (1 - s). The floor was truncated to the
+    // price grid, which lowers it, so a bid one tick under the exact bound filled. With the best
+    // bid 297 and s = 0.00002 the exact floor is 296.99406: the bid at 297 fills, the bid at 296.99 does not.
+    SimSetup sim;
+    sim.setUp();
+    const auto under = 29699_dec / 100_dec;
+    setupLimitOrder(sim.exchange, SimSetup::bookAgent, SimSetup::bookId, OrderDirection::BUY, 1_dec, under, 0_dec);
+    ASSERT_EQ(sim.book->bestBid(), 297_dec);
+
+    const auto payload = MessagePayload::create<PlaceOrderMarketPayload>(
+        OrderDirection::SELL, 2_dec, 0_dec, SimSetup::bookId, Currency::BASE, std::nullopt, STPFlag::NONE);
+    const auto result = sim.exchange->clearingManager().handleOrder(
+        MarketOrderDesc{.agentId = SimSetup::testAgent, .payload = payload});
+    ASSERT_EQ(result.ec, OrderErrorCode::VALID);
+    const auto order = sim.book->placeMarketOrder(
+        OrderClientContext{SimSetup::testAgent}, Timestamp{1}, result.orderSize, OrderDirection::SELL, 0_dec,
+        STPFlag::NONE, SettleFlag{SettleType::FIFO}, Currency::BASE, 2_dec / 100000_dec);
+
+    EXPECT_EQ(sim.book->bestBid(), under) << "the bid under the exact floor must stay on the book";
+    EXPECT_EQ(order->volume(), 1_dec) << "only the bid at 297 fills";
+}
+
+//-------------------------------------------------------------------------
+// Fill-or-kill under the price band
+//-------------------------------------------------------------------------
+
+namespace
+{
+
+// A miner's FOK checked as the exchange checks it, with the band at `band` around `reference` (0 = off). The book:
+// asks 2@303 and 8@307, bids 1@297 and 3@291.
+OrderErrorCode fokUnderTheBand(double band, decimal_t reference, OrderDirection direction, decimal_t volume,
+                               decimal_t price)
+{
+    SimSetup sim;
+    sim.setUp(band);
+    if (band > 0.0) {
+        sim.book->bandRefCached() = reference;
+        sim.book->bandSeeded() = true;
+    }
+    const auto miner = sim.exchange->accounts().registerRemote();
+    const auto payload = MessagePayload::create<PlaceOrderLimitPayload>(
+        direction, volume, price, 0_dec, SimSetup::bookId, Currency::BASE,
+        std::nullopt, false, TimeInForce::FOK, std::nullopt, STPFlag::CO);
+    return sim.exchange->clearingManager().handleOrder(LimitOrderDesc{.agentId = miner, .payload = payload}).ec;
+}
+
+}  // namespace
+
+TEST(FokUnderTheBand, ABuyNeedingVolumeBeyondTheUpperEdgeIsRefusedWhole)
+{
+    // Matching stops at the band's edge, so a FOK whose volume lies past it would fill in part and have the rest
+    // cancelled; the pre-check walked to the order's own limit. Band 2 per cent around 300: edge 306,
+    // so of the 10 at or under 307 only the 2 at 303 can fill.
+    EXPECT_NE(fokUnderTheBand(0.02, 300_dec, OrderDirection::BUY, 5_dec, 307_dec), OrderErrorCode::VALID);
+    EXPECT_EQ(fokUnderTheBand(0.02, 300_dec, OrderDirection::BUY, 2_dec, 307_dec), OrderErrorCode::VALID)
+        << "what fills inside the band is still accepted";
+}
+
+TEST(FokUnderTheBand, ABuyWhoseAsksAllLieBelowTheLowerEdgeIsRefused)
+{
+    // Matching does not start on a level below the lower edge, so a FOK there was killed after its acceptance.
+    // Band 2 per cent around 320: the edges are 313.6 and 326.4, and both asks are below.
+    EXPECT_NE(fokUnderTheBand(0.02, 320_dec, OrderDirection::BUY, 2_dec, 307_dec), OrderErrorCode::VALID);
+}
+
+TEST(FokUnderTheBand, ASellNeedingVolumeBeyondTheLowerEdgeIsRefusedWhole)
+{
+    // Band 2 per cent around 300: edge 294, so of the 4 at or over 291 only the 1 at 297 can fill.
+    EXPECT_NE(fokUnderTheBand(0.02, 300_dec, OrderDirection::SELL, 3_dec, 291_dec), OrderErrorCode::VALID);
+    EXPECT_EQ(fokUnderTheBand(0.02, 300_dec, OrderDirection::SELL, 1_dec, 291_dec), OrderErrorCode::VALID);
+}
+
+TEST(FokUnderTheBand, WithTheBandOffTheChecksAreAsBefore)
+{
+    EXPECT_EQ(fokUnderTheBand(0.0, 300_dec, OrderDirection::BUY, 5_dec, 307_dec), OrderErrorCode::VALID);
+    EXPECT_EQ(fokUnderTheBand(0.0, 300_dec, OrderDirection::SELL, 3_dec, 291_dec), OrderErrorCode::VALID);
+}
+
+//-------------------------------------------------------------------------
+// A crossing order the price band stops
+//-------------------------------------------------------------------------
+
+namespace
+{
+
+struct BandStopsACrossingOrder
+{
+    SimSetup sim;
+    AgentId miner{};
+    std::vector<std::pair<OrderID, decimal_t>> cancelled;
+    boost::signals2::scoped_connection feed;
+
+    BandStopsACrossingOrder(double band, decimal_t reference)
+    {
+        sim.setUp(band);
+        sim.book->bandRefCached() = reference;
+        sim.book->bandSeeded() = true;
+        miner = sim.exchange->accounts().registerRemote();
+        feed = sim.book->signals().cancelOrderDetails.connect(
+            [this](LimitOrder::Ptr o, decimal_t v, BookId) { cancelled.emplace_back(o->id(), v); });
+    }
+
+    OrderErrorCode check(OrderDirection direction, decimal_t volume, decimal_t price)
+    {
+        const auto payload = MessagePayload::create<PlaceOrderLimitPayload>(
+            direction, volume, price, 0_dec, SimSetup::bookId, Currency::BASE,
+            std::nullopt, false, TimeInForce::GTC, std::nullopt, STPFlag::CO);
+        return sim.exchange->clearingManager().handleOrder(LimitOrderDesc{.agentId = miner, .payload = payload}).ec;
+    }
+
+    LimitOrder::Ptr place(OrderDirection direction, decimal_t volume, decimal_t price)
+    {
+        EXPECT_EQ(check(direction, volume, price), OrderErrorCode::VALID);
+        return sim.book->placeLimitOrder(
+            OrderClientContext{miner}, Timestamp{}, volume, direction, price, 0_dec, STPFlag::CO,
+            SettleFlag{SettleType::FIFO}, false, TimeInForce::GTC);
+    }
+};
+
+}  // namespace
+
+TEST(BandStopsACrossingOrder, ACrossingBuyWithEveryAskBeyondTheBandIsRefusedForTheBand)
+{
+    // Matching cannot start, so the order is refused before acceptance with a reason of its own,
+    // rather than acknowledged and then dropped. Band 2 per cent around 290: edge 295.8, the best ask 303.
+    BandStopsACrossingOrder t{0.02, 290_dec};
+    EXPECT_EQ(t.check(OrderDirection::BUY, 1_dec, 305_dec), OrderErrorCode::PRICE_BAND);
+    EXPECT_EQ(t.check(OrderDirection::BUY, 1_dec, 295_dec), OrderErrorCode::VALID) << "a buy that does not cross rests";
+}
+
+TEST(BandStopsACrossingOrder, ACrossingSellWithEveryBidBeyondTheBandIsRefusedForTheBand)
+{
+    // Band 2 per cent around 310: edge 303.8, the best bid 297.
+    BandStopsACrossingOrder t{0.02, 310_dec};
+    EXPECT_EQ(t.check(OrderDirection::SELL, 1_dec, 290_dec), OrderErrorCode::PRICE_BAND);
+}
+
+TEST(BandStopsACrossingOrder, ALeftoverTheBandCutsIsCancelledOnTheRecordNotDropped)
+{
+    // Band 2 per cent around 300: edge 306. A buy of 5 at 307 takes the 2 at 303 and stops at the edge; its 3 left
+    // would still cross the ask at 307, so it cannot rest. It was unregistered with no cancel and no notice; it is
+    // cancelled as an immediate-or-cancel leftover is, so the record and its owner see it end.
+    BandStopsACrossingOrder t{0.02, 300_dec};
+    const auto order = t.place(OrderDirection::BUY, 5_dec, 307_dec);
+    ASSERT_NE(order, nullptr);
+    EXPECT_FALSE(t.sim.book->getOrder(order->id()).has_value()) << "the leftover rests crossing the book";
+    ASSERT_EQ(t.cancelled.size(), 1u) << "the leftover's end has no cancel record";
+    EXPECT_EQ(t.cancelled.front().first, order->id());
+    EXPECT_EQ(t.cancelled.front().second, 3_dec);
+}

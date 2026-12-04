@@ -48,6 +48,12 @@ Message::Ptr canonize(Message::Ptr msg, uint32_t blockIdx, uint32_t blockDim)
     else if (const auto pld = std::dynamic_pointer_cast<PlaceOrderLimitErrorResponsePayload>(payload->payload)) {
         canonizeBookId(pld->requestPayload->bookId);
     }
+    else if (const auto pld = std::dynamic_pointer_cast<ReplaceOrderPayload>(payload->payload)) {
+        canonizeBookId(pld->replacement->bookId);
+    }
+    else if (const auto pld = std::dynamic_pointer_cast<ReplaceOrderErrorResponsePayload>(payload->payload)) {
+        canonizeBookId(pld->requestPayload->replacement->bookId);
+    }
     else if (const auto pld = std::dynamic_pointer_cast<RetrieveOrdersPayload>(payload->payload)) {
         canonizeBookId(pld->bookId);
     }
@@ -121,6 +127,12 @@ std::optional<BookId> rewriteBookId(
         }
         if (const auto pld = std::dynamic_pointer_cast<PlaceOrderLimitErrorResponsePayload>(payload->payload)) {
             return decanonizeBookId(pld->requestPayload->bookId);
+        }
+        if (const auto pld = std::dynamic_pointer_cast<ReplaceOrderPayload>(payload->payload)) {
+            return decanonizeBookId(pld->replacement->bookId);
+        }
+        if (const auto pld = std::dynamic_pointer_cast<ReplaceOrderErrorResponsePayload>(payload->payload)) {
+            return decanonizeBookId(pld->requestPayload->replacement->bookId);
         }
         if (const auto pld = std::dynamic_pointer_cast<RetrieveOrdersPayload>(payload->payload)) {
             return decanonizeBookId(pld->bookId);
@@ -279,6 +291,45 @@ std::optional<DeliveredSeed> readStepSeed(const msgpack::object& batch)
         return std::nullopt;
     }
     return DeliveredSeed{.round = round.as<uint64_t>(), .word = word};
+}
+
+//-------------------------------------------------------------------------
+
+namespace
+{
+std::string_view msgpackTypeName(msgpack::type::object_type t)
+{
+    switch (t) {
+    case msgpack::type::NIL: return "NIL";
+    case msgpack::type::BOOLEAN: return "BOOLEAN";
+    case msgpack::type::POSITIVE_INTEGER: return "POSITIVE_INTEGER";
+    case msgpack::type::NEGATIVE_INTEGER: return "NEGATIVE_INTEGER";
+    case msgpack::type::FLOAT32: return "FLOAT32";
+    case msgpack::type::FLOAT64: return "FLOAT64";
+    case msgpack::type::STR: return "STR";
+    case msgpack::type::BIN: return "BIN";
+    case msgpack::type::ARRAY: return "ARRAY";
+    case msgpack::type::MAP: return "MAP";
+    case msgpack::type::EXT: return "EXT";
+    }
+    return "UNKNOWN";
+}
+}  // namespace
+
+bool answersState(const msgpack::object& answer, Timestamp published)
+{
+    if (answer.type != msgpack::type::MAP) return true;
+    for (const auto& [k, v] : answer.via.map) {
+        if (k.type != msgpack::type::STR || k.as<std::string_view>() != "answers") continue;
+        if (v.type != msgpack::type::POSITIVE_INTEGER) {
+            // taken as before, so the check is off for this answer; said, so it is not off without a trace
+            fmt::println("VALIDATOR ANSWER : an 'answers' of msgpack type {} cannot be read; taken as the answer",
+                msgpackTypeName(v.type));
+            return true;
+        }
+        return v.as<uint64_t>() == static_cast<uint64_t>(published);
+    }
+    return true;
 }
 
 //-------------------------------------------------------------------------

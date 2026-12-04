@@ -29,7 +29,7 @@
 namespace taosim::xml
 {
 
-inline constexpr std::array<std::string_view, 221> kKnownAttributes{{
+inline constexpr std::array<std::string_view, 223> kKnownAttributes{{
     "GBM_X0",
     "GBM_mu",
     "GBM_seed",
@@ -58,6 +58,7 @@ inline constexpr std::array<std::string_view, 221> kKnownAttributes{{
     "beta",
     "blockCount",
     "bookStateEndpoint",
+    "books",
     "cap",
     "capacity",
     "cascadeLimit",
@@ -185,6 +186,7 @@ inline constexpr std::array<std::string_view, 221> kKnownAttributes{{
     "shapeMakerRebate",
     "sharedQuoteBalances",
     "shiftPercentage",
+    "side",
     "sigma",
     "sigmaC",
     "sigmaCRegime",

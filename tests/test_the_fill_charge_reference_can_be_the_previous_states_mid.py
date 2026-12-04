@@ -53,4 +53,4 @@ def test_the_dial_reaches_the_accumulator_from_the_trade_path():
     from taos.im.validator import trade
     src = inspect.getsource(trade.update_trade_volumes)
     assert "_charge_ref = str(debeta_dial(_debeta_cfg, 'charge_ref'))" in src
-    assert src.count("charge_ref=_charge_ref") == 2, "the paid leg and the alternative mark's leg"
+    assert src.count("charge_ref=_charge_ref") == 3, "the paid leg, the alternative mark's leg and the close-out mark's leg"

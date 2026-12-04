@@ -383,7 +383,7 @@ TEST_F(DistributedInboundCheckTest, ACancelOnABookThatDoesNotExistIsRefusedAsBef
 
     const auto refusal = answer<CancelOrdersErrorResponsePayload>("ERROR_RESPONSE_DISTRIBUTED_CANCEL_ORDERS");
     ASSERT_NE(refusal, nullptr);
-    EXPECT_EQ(refusal->errorPayload->message, "Order IDs 3 do not exist.");
+    EXPECT_EQ(refusal->errorPayload->message, "Cancellations refused: 3 ORDER_NOT_FOUND.");
 }
 
 //-------------------------------------------------------------------------

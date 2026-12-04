@@ -5,6 +5,7 @@
 #pragma once
 
 #include <deque>
+#include <unordered_map>
 #include <stdexcept>
 
 #include <fmt/format.h>
@@ -87,11 +88,31 @@ public:
     template<typename... Args>
     void logTrade(Args&&... args);
 
+    // How an order left the book, kept for the most recent departures so a late cancel can say which.
+    enum class Departure : uint8_t
+    {
+        FILLED,
+        CANCELLED
+    };
     void placeOrder(const MarketOrder::Ptr& order);
     void placeOrder(const LimitOrder::Ptr& order);
     void placeLimitBuy(const LimitOrder::Ptr& order);
     void placeLimitSell(const LimitOrder::Ptr& order);
     bool cancelOrder(OrderID orderId, std::optional<taosim::decimal_t> volumeToCancel = {});
+    // WHY A CANCEL FAILED: an order never here (or another agent's, which the caller judges), one that
+    // filled, one already cancelled, or a volume that cuts to zero at the book's decimals, which is refused rather than
+    // answered as a cancel of nothing. The names are the reasons the miner is told.
+    enum class CancelOutcome : uint8_t
+    {
+        CANCELLED,
+        ORDER_NOT_FOUND,
+        ALREADY_FILLED,
+        ALREADY_CANCELLED,
+        ZERO_AFTER_CUT
+    };
+    [[nodiscard]] CancelOutcome tryCancelOrder(
+        OrderID orderId, std::optional<taosim::decimal_t> volumeToCancel = {});
+    [[nodiscard]] std::optional<Departure> departure(OrderID orderId) const noexcept;
     // Restore un-executed volume onto a still-resting order (partial-fill reconciliation).
     // Updates BOTH the order and its price-level aggregate (by the order's totalVolume change) so
     // the L2 level stays consistent (a raw setVolume would desync the level and later underflow
@@ -99,7 +120,7 @@ public:
     bool restoreRestingOrderVolume(OrderID orderId, taosim::decimal_t deltaVolume);
     [[nodiscard]] std::optional<LimitOrder::Ptr> getOrder(OrderID orderId) const;
     void registerLimitOrder(const LimitOrder::Ptr& order);
-    void unregisterLimitOrder(const LimitOrder::Ptr& order);
+    void unregisterLimitOrder(const LimitOrder::Ptr& order, Departure cause);
     taosim::decimal_t processAgainstTheBuyQueue(const Order::Ptr& order, taosim::decimal_t minPrice);
     taosim::decimal_t processAgainstTheSellQueue(const Order::Ptr& order, taosim::decimal_t maxPrice);
     [[nodiscard]] taosim::book::TickContainer* preventSelfTrade(
@@ -159,7 +180,9 @@ private:
 
     // Whether the order is an IOC or FOK, in which case what matching left of it has been cancelled.
     [[nodiscard]] bool cancelImmediateRemainder(const LimitOrder::Ptr& order);
-    void announceCancellation(OrderID orderId, AgentId ownerId, taosim::decimal_t volume);
+    void cancelBandStoppedRemainder(const LimitOrder::Ptr& order);
+    void announceCancellation(
+        OrderID orderId, AgentId ownerId, taosim::decimal_t volume, std::string_view reason = {});
 
     Simulation* m_simulation;
     BookId m_id;
@@ -194,6 +217,9 @@ private:
     std::map<OrderID, UnregisteredOrder> m_unregistered;
     std::deque<OrderID> m_unregisteredQueue;
     size_t m_unregisteredCapacity{0};
+    std::unordered_map<OrderID, Departure> m_departures;
+    std::deque<OrderID> m_departureQueue;
+    static constexpr size_t s_departureCapacity{1u << 16};
     taosim::book::OrderContainer m_buyQueue;
     taosim::book::OrderContainer m_sellQueue;
     mutable TopOfBook m_topOfBook;

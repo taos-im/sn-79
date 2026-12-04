@@ -2,7 +2,7 @@
 the dashboards' Scoring Config table can show them: the making basis and its horizon, the tether multiple, the class
 weights, the skill bar share and the skill hurdle, and from 0.6.4 the making fee weight, the capture market votes
 switch and the skill share EMA switch, and from 0.6.6 the skill leg's mark and the alternative mark it publishes beside
-it, so the board can expect the mark that pays. The whitelist is hand-built in the validator's report payload, so a dial
+it, so a reader can tell the mark that pays. The whitelist is hand-built in the validator's report payload, so a dial
 missing from it never reaches a dashboard however it is set. The PnL Score's daily-return bounds are published from
 the dials the PnL Score reads, scoring.pnl.normalization, not from a path the config does not carry."""
 import argparse
@@ -19,6 +19,7 @@ EXPECTED = {
     "debeta_skill_min_books_share": 0.15625,
     "debeta_skill_hurdle_bps": 2.3,
     "debeta_making_fee_weight": 0.005,
+    "debeta_skill_fee_weight": 0.0,
     "debeta_capture_market_votes": 0,
     "debeta_skill_share_ema": 0,
     "debeta_mark_mode": "mid",

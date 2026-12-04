@@ -22,7 +22,7 @@ import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
-from taos.im.validator.scoring_shadow import _STRUCT_NAMES, _rebuild_structs
+from taos.im.validator.scoring_shadow import _STRUCT_NAMES, ForkedWriter, _rebuild_structs
 
 logger = logging.getLogger(__name__)
 
@@ -124,25 +124,37 @@ class _PlainPickler(pickle.Pickler):
         return NotImplemented
 
 
-def _write_records(f, v, meta, fields) -> None:
-    """One record per top-level entry, so no single pickle holds the GIL for a whole structure."""
-    p = _PlainPickler(f, protocol=5)
-
-    def dump(rec):
-        p.dump(rec)
-        p.clear_memo()
-
-    dump(("meta", meta))
+def _records(v, meta, fields):
+    """The snapshot's records in order: one per top-level entry, so no single pickle holds the GIL for a whole
+    structure."""
+    yield ("meta", meta)
     for name in _STRUCT_NAMES:
         obj = getattr(v, name, {})
         if isinstance(obj, dict):
-            dump(("struct", name))
-            for key, value in list(dict(obj).items()):
-                dump(("item", key, value))
+            yield ("struct", name)
+            for key, value in list(obj.items()):
+                yield ("item", key, value)
         else:
-            dump(("whole", name, obj))
-    dump(("fields", fields))
-    dump(("end", len(_STRUCT_NAMES)))
+            yield ("whole", name, obj)
+    yield ("fields", fields)
+    yield ("end", len(_STRUCT_NAMES))
+
+
+def _write_records(f, v, meta, fields) -> None:
+    p = _PlainPickler(f, protocol=5)
+    for rec in _records(v, meta, fields):
+        p.dump(rec)
+        p.clear_memo()
+
+
+async def _write_records_on_loop(f, v, meta, fields) -> None:
+    """Each record pickled whole on the event loop, so no other coroutine changes an entry in the middle of its
+    pickle, with a yield between records so the loop keeps serving the next state's query through the write."""
+    p = _PlainPickler(f, protocol=5)
+    for rec in _records(v, meta, fields):
+        p.dump(rec)
+        p.clear_memo()
+        await asyncio.sleep(0)
 
 
 def _finish(tmp, path) -> None:
@@ -370,8 +382,10 @@ def mark_if_checkpointed(v, state, prev_ts, run_id) -> bool:
 
 async def take_due_snapshot(v, state):
     """At the start of a marked state's reward, under the reward lock: write the snapshot of the state the engine
-    checkpointed, which every structure is still at. The structures are pickled under the lock; the fsync and the
-    rename finish after it. Returns that finishing future, or None when nothing was due or the write failed."""
+    checkpointed, which every structure is still at. A forked copy holds the structures at that instant and pickles
+    them while main goes on, so the lock is held for the fork; without fork they are pickled on the loop under the
+    lock, a record at a time. The fsync and the rename finish on a thread once the copy has written. Returns that
+    finishing future, or None when nothing was due or an on-loop write failed."""
     req = getattr(state, "_checkpoint_snapshot", None)
     if not req:
         return None
@@ -385,34 +399,54 @@ async def take_due_snapshot(v, state):
     meta = snapshot_meta(v, run_id, ts, ckpt)
     fields = {**scoring_fields(v), **query}
     tmp = path + ".tmp"
-    loop = asyncio.get_running_loop()
+    t0 = time.time()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    def _write():
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+    def _write_tmp():
         with open(tmp, "wb", buffering=1 << 20) as f:
             _write_records(f, v, meta, fields)
         return os.path.getsize(tmp)
 
-    t0 = time.time()
-    try:
-        nbytes = await loop.run_in_executor(None, _write)
-    except Exception:
-        logger.exception(f"The scoring snapshot at the engine's checkpoint {ts} could not be written")
+    # a forked copy holds the structures as they are now and pickles them while main goes on: the reward lock is
+    # held for the fork, not the pickle. Without fork the records are pickled on the loop as before.
+    writer = ForkedWriter()
+    forked = writer.start(ts, _write_tmp)
+    if forked:
+        nbytes = None
+    else:
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return None
+            with open(tmp, "wb", buffering=1 << 20) as f:
+                await _write_records_on_loop(f, v, meta, fields)
+            nbytes = os.path.getsize(tmp)
+        except Exception:
+            logger.exception(f"The scoring snapshot at the engine's checkpoint {ts} could not be written")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return None
     held = time.time() - t0
 
     def _complete():
+        written, copy_s = nbytes, None
+        if forked:
+            _tag, ok, value, copy_s = writer.poll(block=True)
+            if not ok:
+                logger.error(f"The scoring snapshot at the engine's checkpoint {ts} could not be written by the copy: {value}")
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return
+            written = value
         try:
             _finish(tmp, path)
         except OSError:
             logger.exception(f"The scoring snapshot at the engine's checkpoint {ts} could not be completed")
             return
         removed = prune_snapshots(v, run_id, log_dir)
-        logger.info(f"Scoring snapshot kept at the engine's checkpoint {ts} ({nbytes / 1e6:.1f}MB, {held:.2f}s "
-                    f"under the reward lock, {time.time() - t0:.2f}s in all); {removed} older removed")
+        how = f"the copy wrote in {copy_s:.2f}s" if forked else "written on the loop"
+        logger.info(f"Scoring snapshot kept at the engine's checkpoint {ts} ({written / 1e6:.1f}MB, {held:.2f}s "
+                    f"under the reward lock, {how}, {time.time() - t0:.2f}s in all); {removed} older removed")
 
     return _FINISHER.submit(_complete)

@@ -82,10 +82,20 @@ ALPHAS = {
 CLASS_OF_BOOK = {0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1}
 
 
+# the scoring-rule dials, every one off: a test that turns one on reads it against the others off, whatever ships
+DIALS_OFF = {
+    "making_alpha_offset": 0.0, "making_alpha_offset_classes": "", "making_pnl_penalty": 0.0,
+    "making_quality_floor": 0.0, "skill_shrink": "off", "skill_shrink_power": 1.0, "skill_min_t": 0.0,
+    "skill_persist_windows": 0,
+}
+
+
 def _validator(class_weights="", hurdle_bps=0.0, notional=None):
     cfg = SimpleNamespace(**isolated(enabled=True, w_make=0.30, centered_window=15, floor_scale=0.0, min_books=1,
                                      making_floor_scale=0.0, skill_rank_scope="positives", making_rank_scope="positives",
                                      presence_gate=0, class_weights=class_weights, skill_hurdle_bps=hurdle_bps))
+    for name, off in DIALS_OFF.items():
+        setattr(cfg, name, off)
     v = SimpleNamespace(config=SimpleNamespace(scoring=SimpleNamespace(debeta=cfg)))
     v.debeta_mtm = {u: dict(b) for u, b in ALPHAS.items()}
     v.debeta_invsum = {u: {k: 0.0 for k in b} for u, b in ALPHAS.items()}
@@ -144,7 +154,7 @@ def test_each_asset_class_shrinks_against_its_own_pool():
             assert got["skill_shrunk_eb"] == pytest.approx(eb[u], rel=1e-12)
     flat = v.debeta_detail
     assert any(abs(v._debeta_class_details[1][u]["skill_shrunk_eb"] - flat[u]["skill_shrunk_eb"]) > 1e-9
-               for u in v._debeta_class_details[1]), "the class pool is not the board's"
+               for u in v._debeta_class_details[1]), "the class pool is not the flat one"
 
 
 def test_the_forms_pay_nothing(monkeypatch):

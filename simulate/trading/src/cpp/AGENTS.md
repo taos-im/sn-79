@@ -121,4 +121,6 @@
 - Avoid `std::function`. When passing, e.g., callbacks, pass them using `<concepts>` facilities. For example, `std::function<bool(int32_t)> criterion` can be replaced with `std::predicate<int32_t> auto criterion`.
 - Use `<cstdint>` types instead of plain integer types to make the byte footprint obvious. `char` is the allowed exception to this rule, which is typically more descriptive than `int8_t`.
 - `size_t` should be used for unsigned size types, `ptrdiff_t` for signed ones. Prefer signed sizes as per the entry regarding `std::ssize`. `std::byte` is off-limits due to poor codegen potential; use `uint8_t` (or plain `char` as, e.g., msgpack uses) instead.
-- Avoid functions like `std::stoi` and `std::stod` and instead prefer `std::from_chars`
+- Conditional statements and loops should always have curly braces around the body that should also be indented. Early returns for conditional statements are an exception to this rule, provided the expression is simple enough.
+- Use `std::decay_t` judiciously. Typically, `std::remove_cvref_t` is what you need.
+- 

@@ -8,10 +8,12 @@ from taos.im.protocol.instructions import UInt32
 from taos.im.protocol.simulator import *
 from taos.common.protocol import AgentResponse
 from taos.im.protocol.exchange.instructions import PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction, CancelOrderInstruction
+from taos.im.protocol.exchange.instructions import ReplaceOrderInstruction
 from taos.im.protocol.exchange.models import OrderDirection, STP, TimeInForce, OrderCurrency, LoanSettlementOption
 
 ExchangeInstruction = Annotated[
-    Union[PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction],
+    Union[PlaceMarketOrderInstruction, PlaceLimitOrderInstruction, CancelOrdersInstruction,
+          ReplaceOrderInstruction],
     Field(discriminator="type")
 ]
 
@@ -193,6 +195,75 @@ class ExchangeAgentResponse(AgentResponse):
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 sltp_std=sltp_std,
+            )
+        )
+
+    def replace_order(
+        self,
+        book_id: UInt32,
+        order_id: UInt32,
+        direction: OrderDirection,
+        quantity: float,
+        price: float,
+        delay: int = 0,
+        clientOrderId: UInt32 | None = None,
+        stp: STP = STP.CANCEL_OLDEST,
+        postOnly: bool = False,
+        timeInForce: TimeInForce = TimeInForce.GTC,
+        expiryPeriod: int | None = None,
+        allowPartial: bool = True,
+    ) -> None:
+        """
+        Add a replace of a resting limit order to the agent response: the engine cancels the order and places the
+        replacement at the back of its price level in one step, or moves nothing.
+
+        Args:
+            book_id (UInt32): The book of the order to replace; the replacement goes on the same book.
+            order_id (UInt32): The engine-assigned ID of the resting order to replace.
+            direction (OrderDirection): The order's side; the replacement is on the same side.
+            quantity (float): The replacement's size.
+            price (float): The replacement's price.
+            delay (int, optional): As on a limit order. Defaults to 0.
+            clientOrderId (UInt32 | None, optional): The replacement's client-specified ID; the cancel and placement
+                notices of a replace that succeeds, and its ERDRO refusal, carry it.
+            stp, postOnly, timeInForce, expiryPeriod: As on a limit order, for the replacement.
+            allowPartial (bool, optional): As on a placement. Defaults to True.
+
+        Returns:
+            None
+
+        Notes:
+            - The replacement keeps the old order's delegate and loan settlement; no stop-loss, take-profit or
+              dynamic band can be given on a replace.
+            - A refused replace (ERDRO: ORDER_NOT_FOUND, REPLACE_MISMATCH for another book or side, or the
+              placement's own reason) moved nothing: the old order still rests.
+            - To shrink an order and keep its place in the queue, cancel part of it instead.
+        """
+        if timeInForce == TimeInForce.GTT and not expiryPeriod:
+            bt.logging.error(
+                "Invalid replace parameters: If using TimeInForce.GTT, expiryPeriod must be specified."
+            )
+            return
+        if timeInForce in [TimeInForce.IOC, TimeInForce.FOK] and postOnly:
+            bt.logging.error(
+                "Invalid replace parameters: IOC/FOK orders cannot be postOnly."
+            )
+            return
+        self.add_instruction(
+            ReplaceOrderInstruction(
+                agentId=self.agent_id,
+                delay=delay,
+                bookId=book_id,
+                orderId=order_id,
+                direction=direction,
+                quantity=quantity,
+                price=price,
+                clientOrderId=clientOrderId,
+                stp=stp,
+                postOnly=postOnly,
+                timeInForce=timeInForce,
+                expiryPeriod=expiryPeriod,
+                allow_partial=allowPartial,
             )
         )
 

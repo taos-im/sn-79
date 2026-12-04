@@ -39,7 +39,7 @@ def test_the_default_layout_loads_as_four_named_classes():
     classes = _layout().asset_classes()
     assert [c.name for c in classes] == ["simulation_0", "simulation_1", "simulation_2", "simulation_3"], (
         "the published layout's classes are the names the migration note and the announcement use")
-    assert [len(c.books) for c in classes] == [64, 64, 64, 64], "the published 64/64/64/64 of 0.6.8"
+    assert [len(c.books) for c in classes] == [96, 96, 96, 96], "the published 96/96/96/96 of 0.6.9"
 
 
 def test_book_ids_run_contiguously_from_zero_across_the_whole_layout():

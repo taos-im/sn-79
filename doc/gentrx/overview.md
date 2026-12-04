@@ -109,7 +109,7 @@ The numbers below cover the GenTRX training footprint only, inside the model env
 | Resource | Minimum | Comfortable | Notes |
 |---|---|---|---|
 | GPU | NVIDIA 8 GB VRAM | 12 GB+ | Needed for scoring; sibling validators can run without GPU but aggregators cannot |
-| RAM | 16 GB | 32 GB | Peak during aggregation + proposal evaluation |
+| RAM | 32 GB | 48 GB+ | The gradient server cycles 21 to 25 GB a round at the 384-book layout (under 9 GB at 256 books), beside the simulator and the validator; peak during aggregation and proposal evaluation |
 | Disk | 50 GB | 100 GB | Validator bucket can be remote (R2/Hippius). Local disk only for checkpoint staging + logs |
 | Bandwidth | 25 Mbps stable | 100 Mbps | Per round: ingest gradients from all miners, publish checkpoint on rolls |
 

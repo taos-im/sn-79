@@ -2,13 +2,12 @@
 # SPDX-License-Identifier: MIT
 """The validator counts, per uid, the fills it takes and makes under the book's dust floor.
 
-A class's prints under their book's floor can come mostly from one coldkey's takers, at just above the minimum order;
-the floor's footprint published per book could say only which books, never who took them. Now each fill side under its
-print's floor is counted for its taker and its maker as timestamped histories over the making window, like the
-order-to-trade reading (block_stats.note_otr): pruned and shifted with the de-beta histories, saved with the state,
-handed to the scoring service child, and published per uid as debeta_dust_takes, debeta_dust_makes and
-debeta_dust_take_share (takes over the uid's fills), so the board's line and the acceptance's row name the taker on
-every read. Nothing is paid or discounted by it."""
+The floor's footprint published per book could say only which books carried prints under their floor, never who took
+them. Now each fill side under its print's floor is counted for its taker and its maker as timestamped histories over
+the making window, like the order-to-trade reading (block_stats.note_otr): pruned and shifted with the de-beta
+histories, saved with the state, handed to the scoring service child, and published per uid as debeta_dust_takes,
+debeta_dust_makes and debeta_dust_take_share (takes over the uid's fills), so every published read names the taker.
+Nothing is paid or discounted by it."""
 import inspect
 import os
 import sys

@@ -158,7 +158,8 @@ def set_delays(self: 'Validator', synapse_responses: dict[int, MarketSimulationS
             seen_books = set()
             if policy == "measured":
                 # the venue's queue: every instruction at the measured delay, a response's cancels before its placements
-                # (a replace lands as cancel then place), no random spread
+                # (a replace sent as a cancel and a place lands as cancel then place; a REPLACE_ORDER does its own
+                # cancel and sorts with the placements), no random spread
                 response.instructions.sort(key=lambda i: 0 if getattr(i, "type", None) == "CANCEL_ORDERS" else 1)
             for instruction in response.instructions:
                 book_id = instruction.bookId

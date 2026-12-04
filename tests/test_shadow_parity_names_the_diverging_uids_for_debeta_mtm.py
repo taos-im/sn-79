@@ -16,7 +16,8 @@ def test_the_mtm_vector_carries_books_and_sum_per_uid_and_the_diff_orders_by_siz
     v = ss.mtm_vector(s)
     assert v == {1: (2, 1.0, 3.0), 2: (0, 0.0, 0.0), 3: (1, 10.0, 7.5)}, "books, summed mark-to-market, summed inventory on those books"
     pv = ss.parity_vectors(s)
-    assert set(pv) == {"n_pnl", "debeta_mtm", "mtm_books"} and pv["n_pnl"] == {1: 2} and pv["debeta_mtm"] == v
+    # "fills_last": the fills each side applied on the last state, named on a mismatch
+    assert set(pv) == {"n_pnl", "debeta_mtm", "mtm_books", "fills_last"} and pv["n_pnl"] == {1: 2} and pv["debeta_mtm"] == v
     assert pv["mtm_books"]["books"][1] == {0: (1.5, 4.0), 2: (-0.5, -1.0)}
     mine = {1: (2, 1.0), 2: (0, 0.0), 3: (1, 10.0), 4: (1, 0.25)}
     theirs = {1: (2, 1.0), 3: (1, 7.0), 4: (1, 0.25), 5: (3, 2.0)}

@@ -106,20 +106,32 @@ def _http_session():
     return s
 
 
-_VERIFIER = None   # the chainlayer's verify_quicknet_beacon once imported; False when the module or the function is absent
+_VERIFIER = None   # the quicknet verifier once found; False when neither the chainlayer nor the fallback is present
+_VERIFIER_NAME = "none"
 
 
 def beacon_verifier():
-    """The chainlayer's quicknet signature verifier (round, signature_hex) -> bool, or None where it is not installed
-    (the public tree ships without the chainlayer; the seed then counts its rounds as drand_unverified)."""
-    global _VERIFIER
+    """The quicknet signature verifier (round, signature_hex) -> bool: the chainlayer's where it is installed, else
+    the pure-Python one (drand_verify, on py_ecc) where that is, else None (the seed then counts its rounds as
+    drand_unverified). The fallback takes seconds a check, so it carries `slow` and the fetch runs it off the loop."""
+    global _VERIFIER, _VERIFIER_NAME
     if _VERIFIER is None:
         try:
             from mvtrx_chainlayer import verify_quicknet_beacon
-            _VERIFIER = verify_quicknet_beacon
+            _VERIFIER, _VERIFIER_NAME = verify_quicknet_beacon, "chainlayer"
         except ImportError:
-            _VERIFIER = False
+            try:
+                from taos.im.validator.drand_verify import verify_quicknet_beacon
+                _VERIFIER, _VERIFIER_NAME = verify_quicknet_beacon, "python"
+            except ImportError:
+                _VERIFIER, _VERIFIER_NAME = False, "none"
     return _VERIFIER or None
+
+
+def verifier_name() -> str:
+    """'chainlayer', 'python' or 'none': which verifier beacon_verifier() found."""
+    beacon_verifier()
+    return _VERIFIER_NAME
 
 
 def signature_verified(beacon: dict, r: int, verifier) -> bool | None:
@@ -215,7 +227,12 @@ async def http_randomness(r: int, on_disagree=None, verifier=_DEFAULT, on_bad_si
             async with session.get(f"{base}/{QUICKNET_CHAIN}/public/{int(r)}") as resp:
                 if resp.status != 200:
                     return base, None
-                rnd, _verified = accept_beacon(await resp.json(content_type=None), r, verifier, on_bad_signature)
+                beacon = await resp.json(content_type=None)
+                if getattr(verifier, "slow", False):
+                    # the pure-Python check takes seconds: off the event loop, the round's answer cached
+                    rnd, _verified = await asyncio.to_thread(accept_beacon, beacon, r, verifier, on_bad_signature)
+                else:
+                    rnd, _verified = accept_beacon(beacon, r, verifier, on_bad_signature)
                 return base, rnd
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             return base, None
@@ -428,7 +445,8 @@ def report_fields(v) -> dict:
     reveal = getattr(v, "fundamental_seed_reveal", None)
     return {"fundamental_seed_commit": commit,
             "fundamental_seed_reveal": dict(reveal) if isinstance(reveal, dict) else None,
-            "fundamental_seed_clock": list(getattr(v, "fundamental_seed_clock", None) or [])}
+            "fundamental_seed_clock": list(getattr(v, "fundamental_seed_clock", None) or []),
+            "fundamental_seed_verifier": verifier_name()}
 
 
 def _record(v, r: int, value: bytes, randomness: bytes, source: str, ts_ns: int) -> None:

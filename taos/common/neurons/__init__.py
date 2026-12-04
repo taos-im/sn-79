@@ -19,6 +19,8 @@
 # DEALINGS IN THE SOFTWARE.
 
 import copy
+import os
+import time
 import typing
 
 import bittensor as bt
@@ -33,6 +35,7 @@ from taos.common.utils.pagerduty import triggerPagerDutyIncident, resolvePagerDu
 from taos import __spec_version__ as spec_version
 from taos.mock import MockSubtensor, MockMetagraph
 from taos.common.utils.subnet_hyperparameters import get_subnet_hyperparameters
+from taos.common.neurons.chain_start import connect_with_retries, hotkeys_match, load_chain_cache, save_chain_cache
 
 
 class BaseNeuron(ABC):
@@ -91,6 +94,8 @@ class BaseNeuron(ABC):
 
         # If a gpu is required, set the device to cuda:N (e.g. cuda:0)
         self.device = self.config.neuron.device
+        # True while the chain endpoint does not answer and the neuron runs on its saved metagraph, syncing disabled.
+        self.chain_offline = False
 
         # Log the configuration for reference.
         bt.logging.info(f"Config:\n{loggable_config(self.config)}")
@@ -114,20 +119,12 @@ class BaseNeuron(ABC):
                     name=self.config.wallet.name,
                     hotkey=self.config.wallet.hotkey
                 )
-            # Pass chain_endpoint positionally (it's the `network` arg of
-            # bt.Subtensor.__init__, which accepts URLs directly) when set.
-            # Using `bt.Subtensor(config=self.config)` instead causes bittensor
-            # 10.3.x to resolve via `config.subtensor.network` first — when
-            # that's a known alias (default 'finney' or anything in the alias
-            # table like 'local'), it overrides chain_endpoint with the alias's
-            # hardcoded URL and yields ConnectionError on the wrong host.
-            _chain_ep = (
-                getattr(self.config.subtensor, "chain_endpoint", None) or ""
+            # A chain that does not answer is retried a few times before the start gives up on it: a start that died on
+            # the first refusal left pm2 restarting the validator without a page while its node was down.
+            self.subtensor = connect_with_retries(
+                self._make_subtensor, attempts=self._chain_connect_attempts(), first_delay=10.0, max_delay=60.0,
+                attempt_timeout=self.CHAIN_CONNECT_ATTEMPT_TIMEOUT,
             )
-            if _chain_ep:
-                self.subtensor = bt.Subtensor(network=_chain_ep)
-            else:
-                self.subtensor = bt.Subtensor(config=self.config)
             # Metagraph must be mechid-aware: per-mechanism storages (Weights,
             # LastUpdate, Incentive, Bonds) live at storage index
             # netuid + mechid*GLOBAL_MAX_SUBNET_COUNT. Without mechid the
@@ -136,13 +133,18 @@ class BaseNeuron(ABC):
             _mechid = getattr(self.config.neuron, "mechid", None)
             if _mechid is None:
                 _mechid = 1 if getattr(self.config, "engine", "simulation") == "exchange" else 0
-            self.metagraph = self.subtensor.metagraph(self.config.netuid, mechid=_mechid)
             self._mechid = int(_mechid)
-            # Weight-setting reads must be mechid-aware. Applied to the primary
-            # subtensor here; subclasses that set weights through additional
-            # connections (e.g. the im validator's maintenance_subtensor) must
-            # call this on those too.
-            self._patch_blocks_since_last_update(self.subtensor)
+            if self.subtensor is None:
+                self._start_offline()
+            else:
+                self.metagraph = self.subtensor.metagraph(self.config.netuid, mechid=_mechid)
+                # A start that reaches its chain resolves any page an earlier failed start left open.
+                self._in_background(self.resolve_chain_page)
+                # Weight-setting reads must be mechid-aware. Applied to the primary
+                # subtensor here; subclasses that set weights through additional
+                # connections (e.g. the im validator's maintenance_subtensor) must
+                # call this on those too.
+                self._patch_blocks_since_last_update(self.subtensor)
 
         # bt 10.3.x's substrate websocket is not thread-safe — concurrent
         # ws.recv() from different threads raises ConcurrencyError. Serialize
@@ -165,9 +167,156 @@ class BaseNeuron(ABC):
         # Retrieve the current subnet hyperparameters
         self.update_hyperparams()
         bt.logging.info(
-            f"Neuron Running! Subnet : {self.config.netuid} | UID : {self.uid} | Endpoint : {self.subtensor.chain_endpoint}"
+            f"Neuron Running! Subnet : {self.config.netuid} | UID : {self.uid} | Endpoint : "
+            f"{self.subtensor.chain_endpoint if self.subtensor is not None else 'none (chain offline)'}"
         )
         self.step = 0
+
+    # Connection attempts at start before a neuron gives up on its chain (about three minutes with the backoff), each
+    # bounded so that a node accepting the socket without answering cannot hold the start for its own retries.
+    CHAIN_CONNECT_ATTEMPTS = 5
+    CHAIN_CONNECT_ATTEMPT_TIMEOUT = float(os.environ.get("CHAIN_CONNECT_ATTEMPT_TIMEOUT_S", "30"))
+    # How long a validator may run on its saved metagraph before it pages critical a second time.
+    CHAIN_OFFLINE_MAX_S = float(os.environ.get("CHAIN_OFFLINE_MAX_HOURS", "6")) * 3600
+    CHAIN_DEDUP = "chain-unreachable"
+    SYNC_DEDUP = "sync-failed"
+
+    def _make_subtensor(self):
+        """A connection to the configured chain endpoint.
+
+        Pass chain_endpoint positionally (it's the `network` arg of bt.Subtensor.__init__, which accepts URLs
+        directly) when set. Using `bt.Subtensor(config=self.config)` instead causes bittensor 10.3.x to resolve via
+        `config.subtensor.network` first: when that's a known alias (default 'finney' or anything in the alias table
+        like 'local'), it overrides chain_endpoint with the alias's hardcoded URL and yields ConnectionError on the
+        wrong host.
+        """
+        chain_ep = getattr(self.config.subtensor, "chain_endpoint", None) or ""
+        return bt.Subtensor(network=chain_ep) if chain_ep else bt.Subtensor(config=self.config)
+
+    def chain_cache_path(self) -> str:
+        return os.path.join(self.config.neuron.full_path, "chain_cache.pkl")
+
+    def _dedup_key(self, kind: str) -> str:
+        engine = getattr(self.config, "engine", "simulation")
+        return f"{kind}:{engine}:{self.config.netuid}:{self.config.wallet.name}:{self.config.wallet.hotkey}"
+
+    def _chain_dedup_key(self) -> str:
+        return self._dedup_key(self.CHAIN_DEDUP)
+
+    def _sync_dedup_key(self) -> str:
+        return self._dedup_key(self.SYNC_DEDUP)
+
+    def _chain_connect_attempts(self) -> int:
+        """A validator retries its chain at start; a miner, which cannot run without it, tries once as before."""
+        return self.CHAIN_CONNECT_ATTEMPTS if self.neuron_type == "ValidatorNeuron" else 1
+
+    def _runs_offline(self) -> bool:
+        """Only a simulation validator runs without its chain: an exchange validator cannot settle without it, and a
+        miner's start needs the chain for its own registration and axon."""
+        return self.neuron_type == "ValidatorNeuron" and getattr(self.config, "engine", "simulation") != "exchange"
+
+    def _start_offline(self):
+        """No connection after every attempt: run on the saved metagraph with syncing disabled, paging once.
+
+        A neuron that may not run offline, or has nothing saved to start from, pages critical and stops.
+        """
+        endpoint = getattr(self.config.subtensor, "chain_endpoint", None) or "the configured network"
+        cache = load_chain_cache(self.chain_cache_path()) if self._runs_offline() else None
+        if cache is None:
+            self.pagerduty_alert(
+                f"Chain unreachable at {endpoint} after {self._chain_connect_attempts()} attempt(s) and no saved "
+                f"metagraph to run on: the neuron cannot start", method="chain", dedup_key=self._chain_dedup_key(),
+                severity="critical")
+            raise ConnectionError(f"chain unreachable at {endpoint}")
+        self.chain_offline = True
+        self.chain_offline_since = time.time()
+        self._offline_stale_paged = False
+        self.metagraph = cache["metagraph"]
+        self.hyperparams = cache.get("hyperparams")
+        self.current_block = cache.get("block")
+        self.cached_max_uids = cache.get("max_uids")
+        self.pagerduty_alert(
+            f"Chain unreachable at {endpoint} after {self.CHAIN_CONNECT_ATTEMPTS} attempts: running with syncing "
+            f"disabled on the metagraph saved at block {cache.get('block')}; each sync retries the connection",
+            method="chain", dedup_key=self._chain_dedup_key())
+
+    def verify_offline_hotkeys(self, state_hotkeys):
+        """An offline start whose saved state and chain cache list different hotkeys would pay one hotkey for
+        another's rounds: page critical and stop instead."""
+        if self.chain_offline and not hotkeys_match(state_hotkeys, self.metagraph.hotkeys):
+            self.pagerduty_alert(
+                "Chain unreachable and the saved state's hotkeys differ from the saved metagraph's: the neuron cannot "
+                "start offline", method="chain", dedup_key=self._chain_dedup_key(), severity="critical")
+            raise RuntimeError("the saved state's hotkeys differ from the chain cache's")
+
+    def reconnect_chain(self, make_extra=None):
+        """One connection attempt while offline, with `make_extra` (a second connection) when given.
+
+        Returns (True, the extra connection) once every connection answered: the neuron is online again, the page is
+        resolved and _on_chain_restored runs. Returns (False, None) otherwise and stays offline; past
+        CHAIN_OFFLINE_MAX_S offline it pages critical once.
+        """
+        subtensor = connect_with_retries(
+            self._make_subtensor, attempts=1, attempt_timeout=self.CHAIN_CONNECT_ATTEMPT_TIMEOUT)
+        extra = None
+        if subtensor is not None and make_extra is not None:
+            extra = connect_with_retries(make_extra, attempts=1, attempt_timeout=self.CHAIN_CONNECT_ATTEMPT_TIMEOUT)
+        if subtensor is None or (make_extra is not None and extra is None):
+            self._check_offline_age()
+            return False, None
+        self.subtensor = subtensor
+        self._patch_blocks_since_last_update(subtensor)
+        self.chain_offline = False
+        bt.logging.info(f"Chain connection restored at {subtensor.chain_endpoint}: syncing resumes")
+        self.resolve_chain_page()
+        if getattr(self, "_offline_stale_paged", False):
+            self.resolve_chain_page(self._chain_dedup_key() + ":stale")
+        self.chain_offline_since = None
+        self._offline_stale_paged = False
+        self._on_chain_restored()
+        return True, extra
+
+    def _check_offline_age(self):
+        since = getattr(self, "chain_offline_since", None)
+        if since is None or getattr(self, "_offline_stale_paged", False):
+            return
+        if time.time() - since > self.CHAIN_OFFLINE_MAX_S:
+            self._offline_stale_paged = True
+            self.pagerduty_alert(
+                f"Chain still unreachable after {self.CHAIN_OFFLINE_MAX_S / 3600:.0f} h: scoring has run on a stale "
+                f"metagraph since block {getattr(self, 'current_block', None)}", method="chain",
+                dedup_key=self._chain_dedup_key() + ":stale", severity="critical")
+
+    def _on_chain_restored(self):
+        """What a neuron redoes once its chain answers again (a validator serves its axon)."""
+
+    def resolve_chain_page(self, dedup_key: str | None = None):
+        """Resolve the incident a chain outage raised (the start's by default, or `dedup_key`)."""
+        if self.config.alerting.pagerduty.integration_key:
+            resolvePagerDutyIncident(
+                integration_keys=[self.config.alerting.pagerduty.integration_key],
+                source=f"{self.config.wallet.name}:{self.config.wallet.hotkey}:chain",
+                dedup_key=dedup_key or self._chain_dedup_key())
+
+    def _in_background(self, fn, *args):
+        """Run fn on a daemon thread, so an alert call never holds the caller (it makes a blocking HTTP request)."""
+        try:
+            Thread(target=fn, args=args, daemon=True).start()
+        except Exception as e:
+            bt.logging.warning(f"Could not start a background call: {e}")
+
+    def save_chain_cache(self):
+        """What a start without the chain runs on, written after each metagraph sync by a neuron that can run
+        offline; never fatal."""
+        if not self._runs_offline():
+            return
+        try:
+            save_chain_cache(self.chain_cache_path(), metagraph=self.metagraph,
+                             hyperparams=getattr(self, "hyperparams", None),
+                             block=getattr(self, "current_block", None),
+                             max_uids=getattr(getattr(self, "subnet_info", None), "max_uids", None))
+        except Exception as e:
+            bt.logging.warning(f"Could not save the chain cache: {e}")
 
     @abstractmethod
     def run(self):
@@ -194,6 +343,10 @@ class BaseNeuron(ABC):
         """
         Wrapper for synchronizing the state of the network for the given miner or validator.
         """
+        if self.chain_offline and not self.reconnect_chain()[0]:
+            if save_state:
+                self.save_state()
+            return
         with self._subtensor_lock:
             # Ensure miner or validator hotkey is still registered on the network.
             self.check_registered()
@@ -203,6 +356,7 @@ class BaseNeuron(ABC):
 
             if self.should_sync_metagraph():
                 self.resync_metagraph()
+                self.save_chain_cache()
 
             if self.should_set_weights():
                 self.set_weights()
@@ -219,6 +373,11 @@ class BaseNeuron(ABC):
             bt.logging.info("Observe mode: skipping registration check.")
             return
         bt.logging.debug("Checking registration...")
+        if self.chain_offline:
+            if self.wallet.hotkey.ss58_address not in self.metagraph.hotkeys:
+                bt.logging.error(f"Wallet: {self.wallet} is not in the saved metagraph of netuid {self.config.netuid}.")
+                exit()
+            return
         if not self.subtensor.is_hotkey_registered(
             netuid=self.config.netuid,
             hotkey_ss58=self.wallet.hotkey.ss58_address,
@@ -235,6 +394,8 @@ class BaseNeuron(ABC):
         Method to update `self.current_block` with the latest block number from the chain.
         """
         bt.logging.debug("Getting latest block number...")
+        if self.chain_offline:
+            return False
         retries = 0
         last_exception = None
         while retries < max_retries:
@@ -254,6 +415,8 @@ class BaseNeuron(ABC):
         Method to update `self.hyperparams` with the latest subnet hyperparameters from the chain.
         """
         bt.logging.debug("Updating Subnet Hyperparams...")
+        if self.chain_offline:
+            return
         self.hyperparams = get_subnet_hyperparameters(self.subtensor, self.config.netuid)
         bt.logging.debug(f"Subnet Hyperparams:\n{self.hyperparams}")
 

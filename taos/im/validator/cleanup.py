@@ -410,9 +410,10 @@ def cleanup_event_loop(self: Validator):
 # That takes about one round, so the wait allows a slow round with a margin.
 STOP_LISTEN_WAIT_S = 15.0
 # The stop save: the rewards queued and a report's preparation, which holds the same lock, stopping the scoring
-# service, then the write of a large state. pm2 kills the validator at its kill timeout, 60 s for one the launcher
-# starts, and the teardown needs the rest.
-STOP_SAVE_TIMEOUT_S = 35.0
+# service, then the write of a large state. pm2 kills the validator at its kill timeout, 90 s for one the launcher
+# starts, and the teardown needs the rest. A large state's whole-state save can take tens of seconds, so the budget
+# is 60 s; the save logs its duration whether it finishes or not.
+STOP_SAVE_TIMEOUT_S = 60.0
 
 
 def await_last_state(self: Validator):
@@ -434,17 +435,19 @@ def save_on_stop(self: Validator):
     if loop is None or loop.is_closed():
         bt.logging.warning("No main loop to save the state on; the restart loads the last periodic save")
         return
+    started = time.time()
     try:
         if loop.is_running():
             asyncio.run_coroutine_threadsafe(save_state_on_stop(self), loop).result(timeout=STOP_SAVE_TIMEOUT_S)
         else:
             loop.run_until_complete(asyncio.wait_for(save_state_on_stop(self), STOP_SAVE_TIMEOUT_S))
+        bt.logging.info(f"Stop save done in {time.time() - started:.1f}s of its {STOP_SAVE_TIMEOUT_S:.0f}s budget")
     except (FuturesTimeout, asyncio.TimeoutError):
         bt.logging.error(
-            f"The stop save did not finish within {STOP_SAVE_TIMEOUT_S:.0f}s; the restart may load the last "
-            f"periodic save")
+            f"The stop save did not finish within its {STOP_SAVE_TIMEOUT_S:.0f}s budget ({time.time() - started:.1f}s "
+            f"elapsed); the restart may load the last periodic save")
     except Exception as ex:
-        bt.logging.error(f"Stop save failed: {ex}")
+        bt.logging.error(f"Stop save failed after {time.time() - started:.1f}s: {ex}")
         bt.logging.error(traceback.format_exc())
 
 
@@ -462,6 +465,9 @@ def cleanup(self: Validator):
     try:
         wait_timeout = 30.0
         wait_start = time.time()
+        shadow = getattr(self, '_scoring_shadow', None)
+        if shadow is not None:
+            shadow.closing = True
         if saves_on_stop(self):
             await_last_state(self)
             save_on_stop(self)

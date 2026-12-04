@@ -4,6 +4,9 @@
  */
 #include "MultiBookExchangeAgent.hpp"
 
+#include <taosim/accounting/LiftedOrder.hpp>
+#include <magic_enum/magic_enum.hpp>
+
 #include "Simulation.hpp"
 #include <json_util.hpp>
 #include <taosim/net/net.hpp>
@@ -681,8 +684,7 @@ void MultiBookExchangeAgent::configure(const pugi::xml_node& node)
 void MultiBookExchangeAgent::recordPoolPlacement(
     TradeID id, AgentId agentId, PlaceOrderLimitPayload::Ptr order, std::optional<OrderID> orderId) noexcept
 {
-    // The deadline in the sweep's unit, SECONDS from the block's chain time, as L3Backlog's gttDeadlineSeconds and the
-    // per-batch scan build it: the block this placement is made in plus the order's period.
+    // The deadline in SECONDS from the block's chain time: the block this placement is made in plus the order's period.
     std::optional<Timestamp> gttDeadline;
     if (order && order->expiryPeriod) {
         const auto blockTs = simulation()->blockTimestamp();
@@ -784,7 +786,8 @@ enum class DistributedRequest
     RETRIEVE_ORDERS,
     CANCEL_ORDERS,
     CLOSE_POSITIONS,
-    RESET_AGENT
+    RESET_AGENT,
+    REPLACE_ORDER
 };
 
 // Each family is named by exactly one type; the margin call is the exchange's own market order.
@@ -799,6 +802,7 @@ enum class DistributedRequest
     if (type == "DISTRIBUTED_CANCEL_ORDERS" || type == "DISTRIBUTED_EXPIRE_ORDERS") return CANCEL_ORDERS;
     if (type == "DISTRIBUTED_CLOSE_POSITIONS") return CLOSE_POSITIONS;
     if (type == "DISTRIBUTED_RESET_AGENT") return RESET_AGENT;
+    if (type == "DISTRIBUTED_REPLACE_ORDER") return REPLACE_ORDER;
     return std::nullopt;
 }
 
@@ -812,6 +816,10 @@ enum class DistributedRequest
         case CANCEL_ORDERS: return std::dynamic_pointer_cast<CancelOrdersPayload>(payload) != nullptr;
         case CLOSE_POSITIONS: return std::dynamic_pointer_cast<ClosePositionsPayload>(payload) != nullptr;
         case RESET_AGENT: return std::dynamic_pointer_cast<ResetAgentsPayload>(payload) != nullptr;
+        case REPLACE_ORDER: {
+            const auto replace = std::dynamic_pointer_cast<ReplaceOrderPayload>(payload);
+            return replace != nullptr && replace->replacement != nullptr;
+        }
     }
     return false;
 }
@@ -826,10 +834,43 @@ enum class DistributedRequest
         case PLACE_ORDER_LIMIT: return std::static_pointer_cast<PlaceOrderLimitPayload>(payload)->bookId;
         case RETRIEVE_ORDERS: return std::static_pointer_cast<RetrieveOrdersPayload>(payload)->bookId;
         case CLOSE_POSITIONS: return std::static_pointer_cast<ClosePositionsPayload>(payload)->bookId;
+        case REPLACE_ORDER: return std::static_pointer_cast<ReplaceOrderPayload>(payload)->replacement->bookId;
         case CANCEL_ORDERS:
         case RESET_AGENT: return std::nullopt;
     }
     return std::nullopt;
+}
+
+// A resting GTT order's expiry: the exchange's own cancel at the order's deadline, in the stepped simulation only.
+// A host whose clock does not advance between instructions expires GTT orders itself.
+//
+// OCCURRENCE AT THE DEADLINE, DELAY ZERO. respondToMessage answers a message with the same latency the message took to
+// arrive (arrival - occurrence), the symmetric network model. Scheduled as (now, expiryPeriod) the expiry arrived with a
+// latency of one whole expiry period, so the owner learned of it one expiry period late.
+// A message that occurs at the deadline and arrives at the deadline answers at the deadline. Only an
+// order that rests has anything to expire: one filled whole on arrival queued a no-op expiry held in the queue and
+// every checkpoint until its deadline.
+void queueExpiry(
+    Simulation* simulation,
+    const std::string& exchangeName,
+    const Message& msg,
+    AgentId agentId,
+    const PlaceOrderLimitPayload& order,
+    OrderID orderId,
+    bool rests)
+{
+    if (order.timeInForce != taosim::TimeInForce::GTT || !order.expiryPeriod.has_value() || !rests) return;
+    if (simulation->proxy() != nullptr && simulation->proxy()->exchangeServiceMode()) return;
+    simulation->dispatchMessage(
+        simulation->currentTimestamp() + order.expiryPeriod.value(),
+        Timestamp{},
+        msg.source,
+        exchangeName,
+        "DISTRIBUTED_EXPIRE_ORDERS",
+        MessagePayload::create<DistributedAgentResponsePayload>(
+            agentId,
+            MessagePayload::create<CancelOrdersPayload>(
+                std::vector{taosim::event::Cancellation{orderId}}, order.bookId)));
 }
 
 // The line names the message by its type and that type's length, and carries none of its content.
@@ -879,7 +920,7 @@ void MultiBookExchangeAgent::handleDistributedMessage(const Message::Ptr& msg)
         // A delayed instruction reaches the exchange when its delay ends, so this reads the cap as it stands at
         // execution. The exchange's own orders on the account (a margin call, a stop-loss or take-profit close)
         // reduce a position and pass.
-        const bool placement = *request == PLACE_ORDER_LIMIT
+        const bool placement = *request == PLACE_ORDER_LIMIT || *request == REPLACE_ORDER
             || (*request == PLACE_ORDER_MARKET && !msg->type.ends_with("_MC")
                 && std::static_pointer_cast<PlaceOrderMarketPayload>(payload->payload)->closeReason == 0);
         if (placement && m_cappedPairs.contains({payload->agentId, *bookId})) {
@@ -899,6 +940,10 @@ void MultiBookExchangeAgent::handleDistributedMessage(const Message::Ptr& msg)
             if (*request == PLACE_ORDER_LIMIT) {
                 return MessagePayload::create<PlaceOrderLimitErrorResponsePayload>(
                     std::static_pointer_cast<PlaceOrderLimitPayload>(payload->payload), error);
+            }
+            if (*request == REPLACE_ORDER) {
+                return MessagePayload::create<ReplaceOrderErrorResponsePayload>(
+                    std::static_pointer_cast<ReplaceOrderPayload>(payload->payload), error);
             }
             if (*request == CLOSE_POSITIONS) {
                 const auto closes = std::static_pointer_cast<ClosePositionsPayload>(payload->payload);
@@ -922,6 +967,7 @@ void MultiBookExchangeAgent::handleDistributedMessage(const Message::Ptr& msg)
         case CANCEL_ORDERS: return handleDistributedCancelOrders(msg);
         case CLOSE_POSITIONS: return handleDistributedClosePositions(msg);
         case RESET_AGENT: return handleDistributedAgentReset(msg);
+        case REPLACE_ORDER: return handleDistributedReplaceOrder(msg);
     }
 }
 
@@ -1346,33 +1392,137 @@ void MultiBookExchangeAgent::handleDistributedPlaceLimitOrder(const Message::Ptr
             MessagePayload::create<PlaceOrderLimitResponsePayload>(order->id(), subPayload)),
         0);
 
-    // In exchange-service mode the sim clock (m_time.current) is set per instruction to
-    // instr.delay and never advances monotonically, so a time-scheduled expiry queued here
-    // would never fire (and would leak in the queue). GTT expiry is instead driven per batch
-    // off the block clock by Exchange::expireGTTOrders. Keep the scheduler for the stepped
-    // distributed sim, where the message queue is drained by Simulation::step().
-    //
-    // OCCURRENCE AT THE DEADLINE, DELAY ZERO. respondToMessage answers a message with the same latency the
-    // message took to arrive (arrival - occurrence), the symmetric network model. Scheduled as (now,
-    // expiryPeriod) this expiry arrived with a latency of one whole expiry period, so the owner's
-    // RESPONSE_DISTRIBUTED_CANCEL_ORDERS was sent back with that same latency: the order was cancelled
-    // at the deadline and the miner learned of it one expiry period later (the internal simulation checks,
-    // s_gtd: the RDCO for order 103816 arrived, late; order 52474's fell outside a 120 s wall budget
-    // and read as never sent). A message that occurs at the deadline and arrives at the deadline
-    // answers at the deadline.
-    if (subPayload->timeInForce == taosim::TimeInForce::GTT && subPayload->expiryPeriod.has_value()
-        && (simulation()->proxy() == nullptr || !simulation()->proxy()->exchangeServiceMode())) {
-        simulation()->dispatchMessage(
-            simulation()->currentTimestamp() + subPayload->expiryPeriod.value(),
-            Timestamp{},
-            msg->source,
-            name(),
-            "DISTRIBUTED_EXPIRE_ORDERS",
+    queueExpiry(
+        simulation(), name(), *msg, payload->agentId, *subPayload, order->id(),
+        m_books[subPayload->bookId]->getOrder(order->id()).has_value());
+}
+
+//-------------------------------------------------------------------------
+
+// A miner's replace of its resting limit order: the order is cancelled and its replacement placed in
+// one step, or nothing moves. The replacement is checked before anything moves, with the old order counted free; a
+// refusal is one ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER and leaves the old order resting where it was. A success is
+// told as the cancel of the old order, then the placement of the replacement, which goes to the back of its level.
+void MultiBookExchangeAgent::handleDistributedReplaceOrder(const Message::Ptr& msg)
+{
+    const auto payload = std::static_pointer_cast<DistributedAgentResponsePayload>(msg->payload);
+    const auto replace = std::static_pointer_cast<ReplaceOrderPayload>(payload->payload);
+    const auto replacement = replace->replacement;
+    const auto bookId = replacement->bookId;
+    const auto& book = m_books[bookId];
+    const bool answers = !simulation()->m_replayMode || simulation()->isReplacedAgent(msg->source);
+
+    const auto refuse = [&](std::string_view reason) {
+        simulation()->logDebug("Refused Replace by Distributed Agent - {} : {}", reason, payload);
+        if (!answers) return;
+        fastRespondToMessage(
+            msg,
+            "ERROR",
             MessagePayload::create<DistributedAgentResponsePayload>(
                 payload->agentId,
-                MessagePayload::create<CancelOrdersPayload>(
-                    std::vector{taosim::event::Cancellation{order->id()}}, subPayload->bookId)));
+                MessagePayload::create<ReplaceOrderErrorResponsePayload>(
+                    replace, MessagePayload::create<ErrorResponsePayload>(std::string{reason}))));
+    };
+    const auto refuseFor = [&](OrderErrorCode ec) { refuse(OrderErrorCode2StrView(ec)); };
+
+    const auto old = book->getOrder(replace->orderId);
+    const auto ctxIt = book->orderToClientInfo().find(replace->orderId);
+    if (!old || ctxIt == book->orderToClientInfo().end() || ctxIt->second.agentId != payload->agentId) {
+        return refuseFor(OrderErrorCode::ORDER_NOT_FOUND);
     }
+    if ((*old)->direction() != replacement->direction) {
+        return refuseFor(OrderErrorCode::REPLACE_MISMATCH);
+    }
+    if (replacement->leverage != 0_dec) {
+        return refuseFor(OrderErrorCode::INVALID_LEVERAGE);
+    }
+    if (replacement->stopLoss.has_value() || replacement->takeProfit.has_value()) {
+        return refuseFor(OrderErrorCode::CONTRACT_VIOLATION);
+    }
+    // The replacement is the old order's: its delegate and its loan settlement are carried, not sent.
+    replacement->delegate = ctxIt->second.delegate;
+    replacement->settleFlag = (*old)->settleFlag();
+    if (const auto ec = offGrid(*replacement)) {
+        return refuseFor(*ec);
+    }
+    if (simulation()->shouldAdjustLimitPrice(msg)) {
+        const auto now = simulation()->currentTimestamp();
+        const auto it = simulation()->timestampToMidPrice().find(now);
+        const auto prevailingMidPrice = book->midPrice();
+        if (it != simulation()->timestampToMidPrice().end() && it->second > 0_dec && prevailingMidPrice > 0_dec) {
+            replacement->price = replacement->price / it->second * prevailingMidPrice;
+        }
+    }
+
+    const taosim::matching::OrderDesc desc =
+        taosim::matching::LimitOrderDesc{.agentId = payload->agentId, .payload = replacement};
+    const auto validation = [&] {
+        taosim::accounting::LiftedOrder lifted{accounts().at(payload->agentId), bookId, *old};
+        auto result = m_clearingManager->validateOrder(desc);
+        lifted.restore();
+        return result;
+    }();
+    if (!validation.has_value()) {
+        return refuseFor(validation.error());
+    }
+
+    // The cancel, as a miner's cancel is made, recorded and answered.
+    const auto asCancel = Message::create(
+        msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_CANCEL_ORDERS",
+        MessagePayload::create<DistributedAgentResponsePayload>(
+            payload->agentId,
+            MessagePayload::create<CancelOrdersPayload>(
+                std::vector{taosim::event::Cancellation{replace->orderId}}, bookId)));
+    const auto asPlacement = Message::create(
+        msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_PLACE_ORDER_LIMIT",
+        MessagePayload::create<DistributedAgentResponsePayload>(payload->agentId, replacement));
+    if (m_replayLog) {
+        m_replayEventLoggers.at(bookId)->log(asCancel);
+        m_replayEventLoggers.at(bookId)->log(asPlacement);
+    }
+    const taosim::event::Cancellation cancellation{replace->orderId, (*old)->volume()};
+    book->cancelOrder(replace->orderId);
+    m_signals[bookId]->cancelLog(CancellationWithLogContext(
+        cancellation,
+        std::make_shared<CancellationLogContext>(payload->agentId, bookId, simulation()->currentTimestamp())));
+    if (answers) {
+        respondToMessage(
+            asCancel,
+            MessagePayload::create<DistributedAgentResponsePayload>(
+                payload->agentId,
+                MessagePayload::create<CancelOrdersResponsePayload>(
+                    std::vector{replace->orderId},
+                    MessagePayload::create<CancelOrdersPayload>(std::vector{cancellation}, bookId))));
+    }
+
+    // The placement, from the check the replacement passed: the state it was checked against is the state now, the
+    // old order's reservation released by its cancel as the check counted it.
+    const auto orderResult = m_clearingManager->commitOrder(desc, *validation);
+    const auto order = book->placeLimitOrder(
+        OrderClientContext(payload->agentId, replacement->clientOrderId, replacement->delegate, replacement->currency),
+        msg->arrival,
+        orderResult.orderSize,
+        replacement->direction,
+        replacement->price,
+        replacement->leverage,
+        replacement->stpFlag,
+        replacement->settleFlag,
+        replacement->postOnly,
+        replacement->timeInForce,
+        replacement->expiryPeriod,
+        replacement->currency,
+        replacement->stopLoss,
+        replacement->takeProfit,
+        replacement->placeholder);
+    notifyLimitOrderSubscribers(order, bookId, payload->agentId, true);
+    if (!answers) return;
+    respondToMessage(
+        asPlacement,
+        MessagePayload::create<DistributedAgentResponsePayload>(
+            payload->agentId, MessagePayload::create<PlaceOrderLimitResponsePayload>(order->id(), replacement)),
+        0);
+    queueExpiry(
+        simulation(), name(), *msg, payload->agentId, *replacement, order->id(), book->getOrder(order->id()).has_value());
 }
 
 //-------------------------------------------------------------------------
@@ -1416,9 +1566,11 @@ void MultiBookExchangeAgent::handleDistributedCancelOrders(const Message::Ptr& m
     std::vector<taosim::event::Cancellation> cancellations;
     std::vector<taosim::event::Cancellation> failures;
 
+    std::vector<std::string> reasons;
     if (bookId >= m_books.size()) {
         for (const auto& cancellation : subPayload->cancellations) {
             failures.push_back(cancellation);
+            reasons.emplace_back("ORDER_NOT_FOUND");
         }
     }
     else {
@@ -1429,13 +1581,20 @@ void MultiBookExchangeAgent::handleDistributedCancelOrders(const Message::Ptr& m
         const auto book = m_books[bookId];
         const auto& order2ctx = book->orderToClientInfo();
         for (const auto& cancellation : subPayload->cancellations) {
+            // Another agent's order is not found, whatever became of it; the book says why its own failed.
             auto ctxIt = order2ctx.find(cancellation.id);
-            if (ctxIt == order2ctx.end() || ctxIt->second.agentId != payload->agentId) {
+            if (ctxIt != order2ctx.end() && ctxIt->second.agentId != payload->agentId) {
                 failures.push_back(cancellation);
+                reasons.emplace_back("ORDER_NOT_FOUND");
                 continue;
             }
-            if (book->cancelOrder(cancellation.id, cancellation.volume)) {
+            if (const auto outcome = book->tryCancelOrder(cancellation.id, cancellation.volume);
+                outcome == taosim::book::Book::CancelOutcome::CANCELLED) {
                 cancellations.push_back(cancellation);
+                // A full cancel by the order's owner, recorded for an embedding host when tracking is on.
+                if (m_trackOwnerCancels && !book->getOrder(cancellation.id).has_value()) {
+                    m_ownerCancels.emplace_back(bookId, cancellation.id);
+                }
                 m_signals[bookId]->cancelLog(CancellationWithLogContext(
                     cancellation,
                     std::make_shared<CancellationLogContext>(
@@ -1443,6 +1602,7 @@ void MultiBookExchangeAgent::handleDistributedCancelOrders(const Message::Ptr& m
             }
             else {
                 failures.push_back(cancellation);
+                reasons.emplace_back(magic_enum::enum_name(outcome));
             }
         }
     }
@@ -1469,12 +1629,17 @@ void MultiBookExchangeAgent::handleDistributedCancelOrders(const Message::Ptr& m
         std::vector<OrderID> orderIds = failures
             | views::transform([](const auto& c) { return c.id; })
             | ranges::to<std::vector>();
-        auto errorMsg = fmt::format("Order IDs {} do not exist.", fmt::join(orderIds, ", "));
+        std::vector<std::string> told;
+        for (size_t k = 0; k < orderIds.size(); ++k) {
+            told.push_back(fmt::format("{} {}", orderIds[k], k < reasons.size() ? reasons[k] : "ORDER_NOT_FOUND"));
+        }
+        auto errorMsg = fmt::format("Cancellations refused: {}.", fmt::join(told, ", "));
         auto retSubPayload = MessagePayload::create<CancelOrdersErrorResponsePayload>(
             std::move(orderIds),
             MessagePayload::create<CancelOrdersPayload>(std::move(failures), bookId), 
             MessagePayload::create<ErrorResponsePayload>(std::move(errorMsg))
         );
+        retSubPayload->reasons = std::move(reasons);
         respondToMessage(
             msg,
             "ERROR",
@@ -1838,8 +2003,10 @@ void MultiBookExchangeAgent::handleLocalPlaceLimitOrder(const Message::Ptr& msg)
         MessagePayload::create<PlaceOrderLimitResponsePayload>(order->id(), payload),
         1);
 
-    // Occurrence at the deadline, delay zero: see the distributed placement handler for why.
-    if (payload->timeInForce == taosim::TimeInForce::GTT && payload->expiryPeriod.has_value()) {
+    // Occurrence at the deadline, delay zero, and only for an order that rests: see the distributed placement
+    // handler for why.
+    if (payload->timeInForce == taosim::TimeInForce::GTT && payload->expiryPeriod.has_value()
+        && m_books[payload->bookId]->getOrder(order->id()).has_value()) {
         simulation()->dispatchMessage(
             simulation()->currentTimestamp() + payload->expiryPeriod.value(),
             Timestamp{},
@@ -1893,12 +2060,14 @@ void MultiBookExchangeAgent::handleLocalCancelOrders(const Message::Ptr& msg)
 
     std::vector<taosim::event::Cancellation> cancellations;
     std::vector<taosim::event::Cancellation> failures;
+    std::vector<std::string> reasons;
     for (auto& cancellation : payload->cancellations) {
         if (cancellation.volume) {
             cancellation.volume = taosim::util::round(
                 cancellation.volume.value(), volumeIncrementDecimals);
         }
-        if (book->cancelOrder(cancellation.id, cancellation.volume)) {
+        if (const auto outcome = book->tryCancelOrder(cancellation.id, cancellation.volume);
+            outcome == taosim::book::Book::CancelOutcome::CANCELLED) {
             cancellations.push_back(cancellation);
             signal->cancelLog(CancellationWithLogContext(
                 cancellation,
@@ -1906,6 +2075,7 @@ void MultiBookExchangeAgent::handleLocalCancelOrders(const Message::Ptr& msg)
         }
         else {
             failures.push_back(cancellation);
+            reasons.emplace_back(magic_enum::enum_name(outcome));
         }
     }
 
@@ -1930,12 +2100,17 @@ void MultiBookExchangeAgent::handleLocalCancelOrders(const Message::Ptr& msg)
         std::vector<OrderID> orderIds = failures
             | views::transform([](const auto& c) { return c.id; })
             | ranges::to<std::vector>();
-        auto errorMsg = fmt::format("Order IDs {} do not exist.", fmt::join(orderIds, ", "));
+        std::vector<std::string> told;
+        for (size_t k = 0; k < orderIds.size(); ++k) {
+            told.push_back(fmt::format("{} {}", orderIds[k], k < reasons.size() ? reasons[k] : "ORDER_NOT_FOUND"));
+        }
+        auto errorMsg = fmt::format("Cancellations refused: {}.", fmt::join(told, ", "));
         auto retSubPayload = MessagePayload::create<CancelOrdersErrorResponsePayload>(
             std::move(orderIds),
             payload,
             MessagePayload::create<ErrorResponsePayload>(std::move(errorMsg))
         );
+        retSubPayload->reasons = std::move(reasons);
         respondToMessage(msg, "ERROR", retSubPayload);
     }
 }
@@ -2483,20 +2658,22 @@ void MultiBookExchangeAgent::tradeCallback(Trade::Ptr trade, BookId bookId)
     const auto restingClientInfo = book->orderToClientInfo().at(restingOrderId);
     const auto aggressiveClientInfo = book->orderToClientInfo().at(aggressingOrderId);
 
-    const auto& fees = m_clearingManager->handleTrade(taosim::matching::TradeDesc{
+    const auto [fees, settlement] = m_clearingManager->handleTrade(taosim::matching::TradeDesc{
         .bookId = bookId,
         .restingAgentId = restingClientInfo.agentId,
         .aggressingAgentId = aggressiveClientInfo.agentId,
         .trade = trade
     });
 
-    auto tradeCtx = TradeContext(bookId, aggressiveClientInfo.agentId, restingClientInfo.agentId, fees);
+    auto tradeCtx = TradeContext(
+        bookId, aggressiveClientInfo.agentId, restingClientInfo.agentId, fees, settlement);
     tradeCtx.initiatorAgentId             = aggressiveClientInfo.initiatorAgentId;
     tradeCtx.aggressingCloseReason        = aggressiveClientInfo.closeReason;
     tradeCtx.aggressingOriginatingOrderId = aggressiveClientInfo.originatingOrderId;
     m_L3Record.at(bookId).push(taosim::event::TradeEvent(trade, std::move(tradeCtx)));
 
-    auto logCtx = std::make_shared<TradeLogContext>(aggressiveClientInfo.agentId, restingClientInfo.agentId, bookId, fees);
+    auto logCtx = std::make_shared<TradeLogContext>(
+        aggressiveClientInfo.agentId, restingClientInfo.agentId, bookId, fees, settlement);
     logCtx->initiatorAgentId = aggressiveClientInfo.initiatorAgentId;
     logCtx->aggressingCloseReason        = aggressiveClientInfo.closeReason;
     logCtx->aggressingOriginatingOrderId = aggressiveClientInfo.originatingOrderId;
@@ -2540,10 +2717,17 @@ void MultiBookExchangeAgent::tradeCallback(Trade::Ptr trade, BookId bookId)
     const auto restingSide = aggressingSide == OrderDirection::BUY
         ? OrderDirection::SELL
         : OrderDirection::BUY;
-    struct Side { OrderID orderId; AgentId agentId; OrderDirection side; };
+    // A stop-loss or take-profit close names the position order it was spawned for, so its fill drains that order's
+    // fired slot.
+    const auto closes = [](const OrderClientContext& info) -> std::optional<OrderID> {
+        return info.closeReason != 0 ? std::optional{info.originatingOrderId} : std::nullopt;
+    };
+    struct Side { OrderID orderId; AgentId agentId; OrderDirection side; std::optional<OrderID> closes; };
     const std::array<Side, 2> sides{{
-        {.orderId = restingOrderId, .agentId = restingClientInfo.agentId, .side = restingSide},
-        {.orderId = aggressingOrderId, .agentId = aggressiveClientInfo.agentId, .side = aggressingSide}
+        {.orderId = restingOrderId, .agentId = restingClientInfo.agentId, .side = restingSide,
+         .closes = closes(restingClientInfo)},
+        {.orderId = aggressingOrderId, .agentId = aggressiveClientInfo.agentId, .side = aggressingSide,
+         .closes = closes(aggressiveClientInfo)}
     }};
     for (const auto& s : sides) {
         m_sltpContainer.onOrderTrade({
@@ -2552,7 +2736,8 @@ void MultiBookExchangeAgent::tradeCallback(Trade::Ptr trade, BookId bookId)
             .agentId = s.agentId,
             .side = s.side,
             .fillPrice = trade->price(),
-            .filledVolume = trade->volume()
+            .filledVolume = trade->volume(),
+            .closes = s.closes
         });
     }
 

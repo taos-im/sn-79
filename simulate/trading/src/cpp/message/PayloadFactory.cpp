@@ -42,6 +42,12 @@ MessagePayload::Ptr PayloadFactory::createFromJsonMessage(const rapidjson::Value
     else if (type == "ERROR_RESPONSE_PLACE_ORDER_LIMIT") {
         return PlaceOrderLimitErrorResponsePayload::fromJson(payloadJson);
     }
+    else if (type == "REPLACE_ORDER") {
+        return ReplaceOrderPayload::fromJson(payloadJson);
+    }
+    else if (type == "ERROR_RESPONSE_REPLACE_ORDER") {
+        return ReplaceOrderErrorResponsePayload::fromJson(payloadJson);
+    }
     else if (type == "RETRIEVE_ORDERS") {
         return RetrieveOrdersPayload::fromJson(payloadJson);
     }
@@ -179,6 +185,12 @@ MessagePayload::Ptr PayloadFactory::createFromMessagePack(
     }
     else if (type == "ERROR_RESPONSE_PLACE_ORDER_LIMIT") {
         return makePayload.operator()<PlaceOrderLimitErrorResponsePayload>();
+    }
+    else if (type == "REPLACE_ORDER") {
+        return makePayload.operator()<ReplaceOrderPayload>();
+    }
+    else if (type == "ERROR_RESPONSE_REPLACE_ORDER") {
+        return makePayload.operator()<ReplaceOrderErrorResponsePayload>();
     }
     else if (type == "RETRIEVE_ORDERS") {
         return makePayload.operator()<RetrieveOrdersPayload>();

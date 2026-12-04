@@ -23,11 +23,12 @@ from collections import defaultdict
 # ("uid_ts"), or in kappa's per-uid books maps ("kappa")
 BOOK_KEYED = {
     "book": (
-        "recent_trades", "debeta_inv", "debeta_inv_alt", "debeta_invn", "debeta_invn_alt", "debeta_pfirst",
-        "debeta_pfirst_alt", "debeta_plast", "debeta_plast_alt", "debeta_drift", "debeta_drift_alt",
-        "debeta_mark_state", "debeta_mark_state_alt", "debeta_capture_mid", "debeta_invn_hist", "debeta_drift_hist",
+        "recent_trades", "debeta_inv", "debeta_inv_alt", "debeta_inv_co", "debeta_invn", "debeta_invn_alt", "debeta_invn_co", "debeta_pfirst",
+        "debeta_pfirst_alt", "debeta_pfirst_co", "debeta_plast", "debeta_plast_alt", "debeta_plast_co", "debeta_drift", "debeta_drift_alt", "debeta_drift_co",
+        "debeta_mark_state", "debeta_mark_state_alt", "debeta_mark_state_co", "debeta_capture_mid", "debeta_invn_hist", "debeta_drift_hist",
         "debeta_pending_inv",   # a block's fills waiting out the impact window, by book
-        "debeta_invn_alt_hist", "debeta_drift_alt_hist", "debeta_conj_farm", "debeta_conj_farm_hist",
+        "debeta_invn_alt_hist", "debeta_drift_alt_hist", "debeta_invn_co_hist", "debeta_drift_co_hist", "debeta_conj_farm",
+        "debeta_conj_farm_hist",
         "debeta_conj_ref", "debeta_conj_samples",
     ),
     "uid": (
@@ -36,12 +37,12 @@ BOOK_KEYED = {
         "initial_balances", "recent_miner_trades", "activity_factors", "pnl_factors", "inventory_quote",
         "capture_buy_sums", "capture_sell_sums", "realized_buy_sums", "realized_sell_sums", "capture_taker_buy_sums",
         "capture_taker_sell_sums", "debeta_mtm", "debeta_invsum", "debeta_heldn", "debeta_heldinv",
-        "debeta_helddrift", "debeta_notional", "debeta_mtm_alt", "debeta_invsum_alt", "debeta_maker_buy_notional",
+        "debeta_helddrift", "debeta_notional", "debeta_mtm_alt", "debeta_mtm_co", "debeta_adj_co", "debeta_invsum_alt", "debeta_invsum_co", "debeta_maker_buy_notional",
         "debeta_maker_sell_notional", "debeta_at_best", "debeta_best_size", "debeta_conj",
         "debeta_capbuy_hist", "debeta_capsell_hist", "debeta_realbuy_hist", "debeta_realsell_hist",
         "debeta_captkbuy_hist", "debeta_captksell_hist", "debeta_mtm_hist", "debeta_invsum_hist",
         "debeta_heldn_hist", "debeta_heldinv_hist", "debeta_helddrift_hist", "debeta_notional_hist",
-        "debeta_mtm_alt_hist", "debeta_invsum_alt_hist", "debeta_maker_buy_notional_hist",
+        "debeta_mtm_alt_hist", "debeta_mtm_co_hist", "debeta_invsum_alt_hist", "debeta_invsum_co_hist", "debeta_maker_buy_notional_hist",
         "debeta_maker_sell_notional_hist", "debeta_at_best_hist", "debeta_best_size_hist", "debeta_conj_hist",
     ),
     "uid_ts": ("realized_pnl_history", "inventory_history"),
@@ -54,9 +55,12 @@ NOT_BOOK_KEYED = (
     "debeta_dusttake_hist", "debeta_dustmake_hist", "debeta_dusttakes", "debeta_dustmakes",   # dust fills
     "capture_fee_check",   # validator-wide, the per-state fee check's counts
     "uid_coldkeys",   # the metagraph's coldkey per uid, the block rule's read, rewritten whole at every sync
+    "trader_coldkeys",   # the bound wallets' coldkey per trader id (the exchange), rewritten whole at each round start
+    "debeta_block_hist",   # the window read's rows per coldkey and side, keyed by neither uid nor book
     "agent_pnl_total", "debeta_cp", "debeta_cp_hist", "debeta_conj_clock", "_debeta_class_vectors",
     "_debeta_handover", "_debeta_seen_tids", "_volume_seen_tids", "_debeta_young_books", "legs_clock",
     "debeta_seam_ts",   # the run change on the new clock (0.6.8, the seam split), validator-wide
+    "_debeta_rule_history",   # per class name and uid, the skill persistence windows: not keyed by book
 )
 
 
@@ -77,6 +81,19 @@ def layout_of(sim) -> dict | None:
         market = hashlib.sha256(json.dumps(signature, sort_keys=True, default=str).encode()).hexdigest()
         out.append({"name": str(c.name), "books": books, "market": market})
     return {"classes": out}
+
+
+def push_layout(sim) -> dict | None:
+    """``{"classes": [{"name", "books"}]}`` for the data service's push, the run's classes in their own order and
+    their books as ints; None where the config has no classes. layout_of's form without the market hash, which only
+    a load onto another layout needs."""
+    try:
+        classes = list(sim.asset_classes())
+    except (AttributeError, KeyError, TypeError):
+        return None
+    if not classes:
+        return None
+    return {"classes": [{"name": str(c.name), "books": [int(b) for b in c.books]} for c in classes]}
 
 
 def book_changes(old: dict | None, new: dict | None) -> dict:

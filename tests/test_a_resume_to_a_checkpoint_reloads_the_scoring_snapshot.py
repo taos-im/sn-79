@@ -394,7 +394,7 @@ def test_a_resume_reinit_counts_as_a_reinit_but_not_toward_the_storm():
     assert shadow.reinits == 1 and not shadow.initialized and hits == [] and len(sent) == 1
     assert shadow._eager_inputs == {}, "a boundary shipped to the dropped replica is never answered by the new one"
     # a validator that restarts into a resume has no replica yet: the child still drops what it buffered, but
-    # nothing was re-initialised, so the board reads the restart as a restart
+    # nothing was re-initialised, so the restart is not counted as a reinit
     shadow.request_reinit(storm=False)
     assert shadow.reinits == 1 and len(sent) == 2
 

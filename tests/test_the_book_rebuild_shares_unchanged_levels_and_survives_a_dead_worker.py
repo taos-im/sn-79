@@ -124,7 +124,7 @@ def test_a_batch_whose_worker_died_is_rebuilt_in_the_calling_process(monkeypatch
             return f
 
     warned = []
-    monkeypatch.setattr(hmod, "get_reusable_executor", lambda max_workers: _Pool())
+    monkeypatch.setattr(hmod, "get_reusable_executor", lambda max_workers, **kw: _Pool())
     monkeypatch.setattr(hmod, "logger", logging.getLogger("test.book_rebuild"))
     hmod.logger.warning = lambda msg, *a, **k: warned.append(msg)
     out = batch_history(snaps, events, batches, 4)

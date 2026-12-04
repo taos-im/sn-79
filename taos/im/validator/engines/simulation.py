@@ -168,6 +168,16 @@ class RunWentBackwardError(RuntimeError):
     """The engine published a state from a run older than the one this validator has locked."""
 
 
+def answered_timestamp(raw_dict) -> int | None:
+    """The timestamp of the state the next answer is for, sent with it as "answers" so the engine drops an answer
+    that names another state (a late answer to a state it sent again); None when the state names no usable one, and
+    the answer then names none, which the engine takes as before."""
+    ts = raw_dict.get("timestamp") if isinstance(raw_dict, dict) else None
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts < 0:
+        return None
+    return ts
+
+
 @contextlib.contextmanager
 def _reward_lock_held(v):
     """Hold the validator's reward lock from the thread handling the engine's events, so a history transition
@@ -209,6 +219,8 @@ class SimulationEngine(MarketEngine):
     _ask_full_accounts = False
     # Called with each state's size as soon as its bytes are read (the validator's offmain_build hook); None, nothing.
     _on_state_bytes = None
+    # The timestamp of the state being answered, named in the answer ("answers"); None before a state is read.
+    _answering_ts = None
 
     def __init__(self, config: Any, validator: "Validator") -> None:
         self.config    = config
@@ -328,6 +340,7 @@ class SimulationEngine(MarketEngine):
         Read one message from /taosim-req, deserialise, and return a NormalizedState.
         """
         receive_start = time.time()
+        self._answering_ts = None
         raw_bytes = await self._recv_bytes()
         _hook = self._on_state_bytes
         if _hook is not None:
@@ -353,6 +366,7 @@ class SimulationEngine(MarketEngine):
                 await asyncio.sleep(0.005 * (2 ** _attempt))
                 raw_bytes = await self._recv_bytes_shm_only(raw_bytes)
         _q4_t_unpack = time.time()
+        self._answering_ts = answered_timestamp(raw_dict)
         # Multi-asset runs publish a composed request; flatten it to the single-market
         # shape (canonical book ids are globally unique, so the merge is lossless) and
         # keep the per-realization metadata for log-dir-scoped consumers.
@@ -481,81 +495,125 @@ class SimulationEngine(MarketEngine):
         valid: list[dict] = []
         v = self.validator
 
-        # Build uid→benchmark-agent map (simulation has no live metagraph)
         bm_by_uid: dict[int, dict] = {
             bm['uid']: bm for bm in getattr(v, 'benchmark_agents', [])
         }
+        now_ms = int(time.time() * 1000)
 
+        # Each order inside its own guard: the service's read was destructive, so an exception leaving this loop would
+        # lose every order of the fetch, neither placed nor refused.
         for order in orders:
-            meta = order.pop('_meta', {})
-            if not meta:
-                logger.warning("_fetch_external_orders: order missing _meta, dropping")
-                continue
-
-            coldkey    = meta.get('coldkey', '')
-            hotkey     = meta.get('hotkey', '')
-            nonce      = meta.get('nonce', 0)
-            signature  = meta.get('signature', '')
-            order_hash = meta.get('order_hash', '')
-            uid        = order.get('agentId')
-
-            if uid is None or not coldkey or not hotkey or not signature:
-                logger.warning("_fetch_external_orders: incomplete metadata, dropping")
-                continue
-
-            # Ownership check for benchmark agents (if known)
-            bm = bm_by_uid.get(uid)
-            if bm is not None:
-                if bm.get('hotkey', '') != hotkey:
-                    logger.warning(f"_fetch_external_orders: hotkey mismatch uid={uid}, dropping")
-                    continue
-                if bm.get('coldkey', '') != coldkey:
-                    logger.warning(f"_fetch_external_orders: coldkey mismatch uid={uid}, dropping")
-                    continue
-
-            # Re-verify signature: hotkey signs "{nonce}.{hotkey}.{uid}.{order_hash}"
-            message = f"{nonce}.{hotkey}.{uid}.{order_hash}"
-            if not ExchangeEngine._verify_sr25519(message, signature, hotkey):
-                logger.warning(
-                    "_fetch_external_orders: invalid signature uid=%d, dropping", uid
-                )
-                continue
-
-            # `self=None` is deliberate and must stay positional: the translator is an instance method
-            # whose only use of `self` is a step simulation has no state for. Passing None skips that
-            # step explicitly; omitting the argument would bind `raw` to `self` instead.
-            translated = ExchangeEngine._translate_ui_order(None, order)
+            try:
+                translated, reason = self._recheck_external_order(order, ExchangeEngine, v, bm_by_uid, now_ms)
+            except Exception as exc:
+                translated, reason = None, f"malformed order: {exc.__class__.__name__}: {exc}"
             if translated is None:
-                logger.warning(
-                    "_fetch_external_orders: unrecognised instruction type uid=%d type=%s, dropping",
-                    uid, order.get('type'),
-                )
+                self._drop_external_order(order, reason)
                 continue
-
-            # Validate bookId against the simulator's active books to prevent C++ vector out-of-range crash
-            book_id = translated.get('payload', {}).get('bookId')
-            active_books = getattr(self, '_active_book_ids', set())
-            if book_id is not None and active_books and int(book_id) not in active_books:
-                logger.warning(
-                    "_fetch_external_orders: bookId=%d not in active books %s, dropping",
-                    int(book_id), sorted(active_books),
-                )
-                continue
-
-            # Thread the exchange-API order UUID through the C++ round trip via
-            # clientOrderId (UInt32, echoed back in RDPOL/RDPOM and ET events).
-            # The data service uses the UUID ('xo' on notices/fills) to drive its
-            # durable order-status store. Counter starts high so it can never
-            # collide with miner-assigned clientOrderIds.
-            ext_oid = order.get('_order_id')
-            if ext_oid and 'payload' in translated and translated.get('type') != 'CANCEL_ORDERS':
-                cloid = self._next_ext_cloid()
-                translated['payload']['clientOrderId'] = cloid
-                self._ext_cloid_to_uuid[cloid] = str(ext_oid)
-
             valid.append(translated)
 
         return valid
+
+    def _recheck_external_order(self, order, xch, v, bm_by_uid, now_ms) -> tuple[dict | None, str | None]:
+        """One fetched order checked again (the validator's half): the uid's owner, a benchmark agent's
+        from its configuration and a miner's from the metagraph; the nonce in the queue's window and not taken before;
+        the hotkey's signature. Returns the engine instruction, or None and the reason it is refused."""
+        from taos.im.validator import client_order_ids, queued_recheck, signed_orders
+
+        meta = order.pop('_meta', {})
+        ids = getattr(self, '_client_id_by_uuid', None)
+        if ids is None:
+            ids = self._client_id_by_uuid = {}
+        client_order_ids.remember(ids, order.get('_order_id'), client_order_ids.client_id_of(order))
+        if not meta:
+            return None, "order missing _meta"
+
+        coldkey    = meta.get('coldkey', '')
+        hotkey     = meta.get('hotkey', '')
+        nonce      = meta.get('nonce', 0)
+        signature  = meta.get('signature', '')
+        order_hash = meta.get('order_hash', '')
+        uid        = order.get('agentId')
+
+        if uid is None or not coldkey or not hotkey or not signature:
+            return None, "incomplete metadata"
+
+        reason = queued_recheck.owner_refusal(uid, hotkey, coldkey, getattr(v, 'metagraph', None), bm_by_uid)
+        if reason is None:
+            reason = queued_recheck.freshness_refusal(self, meta, now_ms)
+        if reason is None:
+            reason = signed_orders.hash_refusal(meta)
+        if reason is not None:
+            return None, reason
+
+        # Re-verify signature: hotkey signs "{nonce}.{hotkey}.{uid}.{order_hash}"
+        message = f"{nonce}.{hotkey}.{uid}.{order_hash}"
+        if not xch._verify_sr25519(message, signature, hotkey):
+            return None, "signature verification failed"
+        # the content checked before the nonce is spent, so a copy changed under the signature cannot spend it
+        reason = signed_orders.content_refusal(order, meta)
+        if reason is not None:
+            return None, reason
+        if not signed_orders.has_signed_form(meta):
+            signed_orders.note_unsigned(self)
+        queued_recheck.seen_nonces(self).record(meta)
+
+        # `self=None` is deliberate and must stay positional: the translator is an instance method
+        # whose only use of `self` is a step simulation has no state for. Passing None skips that
+        # step explicitly; omitting the argument would bind `raw` to `self` instead.
+        translated = xch._translate_ui_order(None, order)
+        if translated is None:
+            return None, f"unrecognised instruction type {order.get('type')}"
+
+        # Validate bookId against the simulator's active books to prevent C++ vector out-of-range crash
+        book_id = translated.get('payload', {}).get('bookId')
+        active_books = getattr(self, '_active_book_ids', set())
+        if book_id is not None and active_books and int(book_id) not in active_books:
+            return None, f"bookId={int(book_id)} not in active books"
+
+        # Thread the exchange-API order UUID through the C++ round trip via
+        # clientOrderId (UInt32, echoed back in RDPOL/RDPOM and ET events).
+        # The data service uses the UUID ('xo' on notices/fills) to drive its
+        # durable order-status store. Counter starts high so it can never
+        # collide with miner-assigned clientOrderIds.
+        ext_oid = order.get('_order_id')
+        if ext_oid and 'payload' in translated and translated.get('type') != 'CANCEL_ORDERS':
+            cloid = self._next_ext_cloid()
+            translated['payload']['clientOrderId'] = cloid
+            self._ext_cloid_to_uuid[cloid] = str(ext_oid)
+
+        return translated, None
+
+    def _drop_external_order(self, order, reason) -> None:
+        """A refused queued order, logged where pm2 sees it (this module's stdlib logger is not routed there) and
+        counted for the drain's gauges. Simulation mode has no notice channel to the data service, so the service is
+        not told."""
+        import bittensor as bt
+
+        self.queued_fetch_drops = getattr(self, 'queued_fetch_drops', 0) + 1
+        uid = order.get('agentId') if isinstance(order, dict) else None
+        oid = order.get('_order_id') if isinstance(order, dict) else None
+        bt.logging.warning(f"_fetch_external_orders: dropping order uid={uid} oid={oid}: {reason}")
+
+    def _drain_external_orders(self) -> list:
+        """The engine's drain, with the orders refused at the fetch since the last drain in its counts, and those queued
+        without a signed form."""
+        from taos.im.validator import signed_orders
+
+        instrs = super()._drain_external_orders()
+        self._count_fetch_drops()
+        if isinstance(getattr(self, 'queued_order_counts', None), dict):
+            self.queued_order_counts['unsigned_form'] = signed_orders.take_unsigned(self)
+        return instrs
+
+    def _count_fetch_drops(self) -> None:
+        """The orders refused at the fetch since the last drain, added to that drain's counts (queued_orders_dropped).
+        """
+        counts = getattr(self, 'queued_order_counts', None)
+        if not isinstance(counts, dict):
+            return
+        counts['dropped'] = int(getattr(self, 'queued_fetch_drops', 0) or 0)
+        self.queued_fetch_drops = 0
 
     def _next_ext_cloid(self) -> int:
         """Monotonic UInt32 clientOrderId for external (exchange-API) orders."""
@@ -610,6 +668,11 @@ class SimulationEngine(MarketEngine):
             if self._ask_full_accounts or deltas_off:
                 response = {**response, "fullAccounts": True}
                 self._ask_full_accounts = False
+                chain = getattr(self.validator, "_accounts_chain", None)
+                if chain is not None:
+                    chain.ask_full()
+            if self._answering_ts is not None:
+                response = {**response, "answers": self._answering_ts}
             if any(isinstance(item, PackedOrders) for item in response.get("responses", ())):  # neuron.orders_packed
                 packed, dropped = pack_batch(response)
                 if dropped:
@@ -1777,6 +1840,8 @@ class SimulationEngine(MarketEngine):
             "ext_cloid_to_uuid": dict(getattr(self, "_ext_cloid_to_uuid", {})),
             "ext_engineoid_to_uuid": dict(getattr(self, "_ext_engineoid_to_uuid", {})),
             "ext_cloid_counter": getattr(self, "_ext_cloid_counter", 0),
+            # the trader's own client order id by order UUID, 'xc' on a resting order's later notices
+            "ext_client_id_by_uuid": dict(getattr(self, "_client_id_by_uuid", None) or {}),
         }
 
     def restore_simulation_state(self, data: dict) -> None:
@@ -1797,6 +1862,7 @@ class SimulationEngine(MarketEngine):
         self._ext_cloid_to_uuid = {int(k): str(u) for k, u in (data.get("ext_cloid_to_uuid") or {}).items()}
         self._ext_engineoid_to_uuid = {int(k): str(u) for k, u in (data.get("ext_engineoid_to_uuid") or {}).items()}
         self._ext_cloid_counter = int(data.get("ext_cloid_counter") or 0)
+        self._client_id_by_uuid = dict(data.get("ext_client_id_by_uuid") or {})
         # recent_trades and recent_miner_trades are deserialized in load_state()
         # pending_notices are deserialized in load_state()
 
@@ -2194,6 +2260,10 @@ class SimulationEngine(MarketEngine):
         (kept_accounts). False when some could not be filled, as for a validator that has just started: the state is
         then skipped (answered with no instructions, like any state the listener does not handle) and the answer asks
         the engine for every account in full, so the next state is complete."""
+        chain = getattr(getattr(self, "validator", None), "_accounts_chain", None)
+        if chain is not None:
+            chain.note_state(raw_dict.get("accounts"), bool(raw_dict.get("dirtyAccountsOnly")),
+                             raw_dict.get("bookFees"))
         if not raw_dict.get("dirtyAccountsOnly"):
             return True
         self.dirty_accounts_only = True

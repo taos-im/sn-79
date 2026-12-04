@@ -106,7 +106,8 @@ void DistributedProxyAgent::handleMessageForExchangeService(Message::Ptr msg)
                 .reason = limitErr->errorPayload->message,
                 .clientOrderId = limitErr->requestPayload->clientOrderId,
                 .volume = limitErr->requestPayload->volume,
-                .price = limitErr->requestPayload->price});
+                .price = limitErr->requestPayload->price,
+                .book = true});
         }
         else if (marketErr && marketErr->requestPayload && marketErr->errorPayload) {
             m_orderRejects.push_back({
@@ -116,7 +117,8 @@ void DistributedProxyAgent::handleMessageForExchangeService(Message::Ptr msg)
                 .reason = marketErr->errorPayload->message,
                 .clientOrderId = marketErr->requestPayload->clientOrderId,
                 .volume = marketErr->requestPayload->volume,
-                .price = std::nullopt});
+                .price = std::nullopt,
+                .book = true});
         }
         else if (pld != nullptr && std::dynamic_pointer_cast<ErrorResponsePayload>(pld->payload)) {
             m_messages.push_back(msg);

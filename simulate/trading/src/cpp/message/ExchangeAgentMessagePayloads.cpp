@@ -375,6 +375,46 @@ PlaceOrderLimitErrorResponsePayload::Ptr PlaceOrderLimitErrorResponsePayload::fr
 
 //-------------------------------------------------------------------------
 
+void ReplaceOrderPayload::jsonSerialize(rapidjson::Document& json, const std::string& key) const
+{
+    auto serialize = [this](rapidjson::Document& json) {
+        replacement->jsonSerialize(json);
+        json.AddMember("orderId", rapidjson::Value{orderId}, json.GetAllocator());
+    };
+    taosim::json::serializeHelper(json, key, serialize);
+}
+
+//-------------------------------------------------------------------------
+
+ReplaceOrderPayload::Ptr ReplaceOrderPayload::fromJson(const rapidjson::Value& json)
+{
+    return MessagePayload::create<ReplaceOrderPayload>(
+        json["orderId"].GetUint(), PlaceOrderLimitPayload::fromJson(json));
+}
+
+//-------------------------------------------------------------------------
+
+void ReplaceOrderErrorResponsePayload::jsonSerialize(rapidjson::Document& json, const std::string& key) const
+{
+    auto serialize = [this](rapidjson::Document& json) {
+        json.SetObject();
+        requestPayload->jsonSerialize(json, "requestPayload");
+        errorPayload->jsonSerialize(json, "errorPayload");
+    };
+    taosim::json::serializeHelper(json, key, serialize);
+}
+
+//-------------------------------------------------------------------------
+
+ReplaceOrderErrorResponsePayload::Ptr ReplaceOrderErrorResponsePayload::fromJson(const rapidjson::Value& json)
+{
+    return MessagePayload::create<ReplaceOrderErrorResponsePayload>(
+        ReplaceOrderPayload::fromJson(json["requestPayload"]),
+        ErrorResponsePayload::fromJson(json["errorPayload"]));
+}
+
+//-------------------------------------------------------------------------
+
 void RetrieveOrdersPayload::jsonSerialize(rapidjson::Document& json, const std::string& key) const
 {
     auto serialize = [this](rapidjson::Document& json) {

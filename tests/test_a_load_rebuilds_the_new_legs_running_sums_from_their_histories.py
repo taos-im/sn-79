@@ -13,10 +13,12 @@ from taos.im.validator import trade
 from taos.im.validator.debeta import prune_hist_2level, sum_hist_1level, sum_hist_2level
 
 TWO_LEVEL = (("debeta_mtm_alt_hist", "debeta_mtm_alt"), ("debeta_invsum_alt_hist", "debeta_invsum_alt"),
+             ("debeta_mtm_co_hist", "debeta_mtm_co"), ("debeta_invsum_co_hist", "debeta_invsum_co"),
              ("debeta_maker_buy_notional_hist", "debeta_maker_buy_notional"),
              ("debeta_maker_sell_notional_hist", "debeta_maker_sell_notional"),
              ("debeta_at_best_hist", "debeta_at_best"), ("debeta_best_size_hist", "debeta_best_size"))
-ONE_LEVEL = (("debeta_invn_alt_hist", "debeta_invn_alt"), ("debeta_drift_alt_hist", "debeta_drift_alt"))
+ONE_LEVEL = (("debeta_invn_alt_hist", "debeta_invn_alt"), ("debeta_drift_alt_hist", "debeta_drift_alt"),
+             ("debeta_invn_co_hist", "debeta_invn_co"), ("debeta_drift_co_hist", "debeta_drift_co"))
 
 
 def _t(p_, q, side, ma, ta):

@@ -52,7 +52,7 @@ TEST(L3SignalWiringTest, ExchangeSignalsRelaysItsOwnLogSignalsIntoL3)
 
 TEST(L3SignalWiringTest, FeedSurvivesGrowthOfTheScopedConnectionVector)
 {
-    // L3Backlog stores its feeds in std::vector<bs2::scoped_connection> and pushes one per book, so the
+    // A host-side subscriber stores its feeds in std::vector<bs2::scoped_connection> and pushes one per book, so the
     // vector reallocates repeatedly during construction. The suspicion was that reallocation destroys
     // moved-from elements and disconnects the live connection with them. Reading Boost refuted it
     // (connection's move ctor resets the source precisely so a moved-from scoped_connection will not
@@ -80,7 +80,7 @@ TEST(L3SignalWiringTest, FeedSurvivesGrowthOfTheScopedConnectionVector)
 
 TEST(L3SignalWiringTest, FullExchangeModeShapeDelivers)
 {
-    // MultiBookExchangeAgent holds std::map<BookId, std::unique_ptr<ExchangeSignals>> and L3Backlog
+    // MultiBookExchangeAgent holds std::map<BookId, std::unique_ptr<ExchangeSignals>> and a host-side subscriber
     // iterates it, connecting one feed per entry into a per-book store. This reproduces both sides
     // together, including the map growing after the feeds are taken, which would invalidate anything
     // that captured an element by reference rather than through the pointer.
@@ -115,7 +115,7 @@ TEST(L3SignalWiringTest, FullExchangeModeShapeDelivers)
 
 TEST(L3SignalWiringTest, TwoSubscribersOnOneL3SignalBothReceive)
 {
-    // Live, each book's L3 has two subscribers: the prediction-time L3EventLogger and L3Backlog's
+    // Live, each book's L3 has two subscribers: the prediction-time L3EventLogger and a host-side
     // deferred feed. Both on-disk families are empty, which is one fact rather than two only if a
     // second subscriber cannot displace the first.
     ExchangeSignals signals;

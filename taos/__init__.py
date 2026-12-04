@@ -19,7 +19,7 @@
 # DEALINGS IN THE SOFTWARE.
 
 # Define the version of the template module.
-__version__ = "0.6.8"
+__version__ = "0.6.9"
 version_split = __version__.split(".")
 __spec_version__ = (
     (1000 * int(version_split[0]))

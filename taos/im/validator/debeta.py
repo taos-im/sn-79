@@ -247,18 +247,28 @@ def _clears(size, floor):
     return size > 0.0 and size >= floor
 
 
+def _vote_weight(size, floor):
+    """A voter's weight in the capture mid: its size up to the median background print the floor is taken from
+    (the floor over DUST_FLOOR_FRAC), so a small print moves the reference by its size and a print of any larger
+    size counts as one median print; before a book has a floor reference every voter weighs the same."""
+    if floor <= 0.0:
+        return 1.0
+    return min(size, floor / DUST_FLOOR_FRAC)
+
+
 def _floored_mean_at(prices, sizes, floors, bgs, i, W, reach, market=False):
-    """The capture mid of print i, the unweighted mean of its voters. The span is print i and the W nearest prints on
-    each side that clear its dust floor, looking at most `reach` prints a side, so prints below the floor neither vote
-    nor take a voter's place. With `market` (scoring.debeta.capture_market_votes) only the background-sided prints of
-    that span vote, and a side holding fewer than CAPTURE_MARKET_MIN of them reaches on, within the reach, until it
-    does: a print between two miners then moves no one's mid at any size. None when nothing votes."""
+    """The capture mid of print i, the size-weighted mean of its voters (_vote_weight). The span is print i and the W
+    nearest prints on each side that clear its dust floor, looking at most `reach` prints a side, so prints below the
+    floor neither vote nor take a voter's place. With `market` (scoring.debeta.capture_market_votes) only the
+    background-sided prints of that span vote, and a side holding fewer than CAPTURE_MARKET_MIN of them reaches on,
+    within the reach, until it does: a print between two miners then moves no one's mid at any size. None when
+    nothing votes."""
     n = len(prices)
     floor = floors[i]
 
     def votes(j):
         return _clears(sizes[j], floor) and (not market or bgs[j])
-    tot, cnt = (prices[i], 1) if votes(i) else (0.0, 0)
+    tot, cnt = (prices[i] * _vote_weight(sizes[i], floor), _vote_weight(sizes[i], floor)) if votes(i) else (0.0, 0.0)
     need = CAPTURE_MARKET_MIN if market else 0
     for step in (-1, 1):
         span = mkt = 0
@@ -268,8 +278,9 @@ def _floored_mean_at(prices, sizes, floors, bgs, i, W, reach, market=False):
                 span += 1
                 if not market or bgs[j]:
                     mkt += 1
-                    tot += prices[j]
-                    cnt += 1
+                    w = _vote_weight(sizes[j], floor)
+                    tot += prices[j] * w
+                    cnt += w
             j += step
     return tot / cnt if cnt else None
 
@@ -277,7 +288,8 @@ def _floored_mean_at(prices, sizes, floors, bgs, i, W, reach, market=False):
 def centered_mid_floored(prices, sizes, floors, W, bgs=None, reach=None, market=False):
     """The capture mid at each print: the print itself and the W nearest prints on each side that clear the print's own
     dust floor (running_floors), reaching past prints below it up to `reach` prints a side (CAPTURE_REACH_WINDOWS x W
-    by default); unweighted like centered_mid, and the plain 2W+1 window when nothing in it is below the floor. With
+    by default); each voter weighted by its size up to the median print (_vote_weight), and the plain 2W+1 window
+    when nothing in it is below the floor. With
     `market` only background-sided prints (`bgs`, _background_sided) vote (see _floored_mean_at). None where nothing
     in reach votes (no reference)."""
     r = int(reach) if reach is not None else CAPTURE_REACH_WINDOWS * W
@@ -943,12 +955,26 @@ def accumulate_counterparties(cp, book_id, trades, *, cp_hist=None, ts=None):
         if ma < 0 or ma == ta:
             continue
         if ta < 0:
-            ta = MARKET_FLOW
+            # a bound trader taking from the maker keeps its own key: its flow is one counterparty's, not the diverse
+            # market's, so a miner trading against its own bound wallet reads as concentration
+            ta = int(t["Tt"]) if t.get("Tt") is not None else MARKET_FLOW
         q = float(t["q"])
         d = cp.setdefault(ma, {})
         d[ta] = d.get(ta, 0.0) + q
         if cp_hist is not None:
             _hadd2(cp_hist, ma, ta, ts, q)
+
+
+def _scored_sides(t):
+    """A bound trader's side (ranges.is_bound_trader) handed on as None, the shape of a pool fill's side that every
+    accumulator skips, its id kept beside it (Mt, Tt) for the counterparty rows: a trader is never scored or paid."""
+    from taos.im.validator.ranges import is_bound_trader
+    for side, keep in (("Ma", "Mt"), ("Ta", "Tt")):
+        v = t.get(side)
+        if v is not None and is_bound_trader(int(v)):
+            t[keep] = int(v)
+            t[side] = None
+    return t
 
 
 def et_book_batches(notices, seen_tids, ts):
@@ -985,8 +1011,8 @@ def et_book_batches(notices, seen_tids, ts):
                 # dynamic fee policy is live and material (maker fees observed inverting from
                 # -0.332% on ordinary fills to +0.626% on sweep fills), and legacy FIFO PnL counts
                 # fees while de-beta does not, so replacing kappa+PnL silently drops them.
-                {"p": n["p"], "q": n["q"], "s": n["s"], "Ma": n.get("Ma"), "Ta": n.get("Ta"),
-                 "i": tid, "Mf": n.get("Mf"), "Tf": n.get("Tf")}
+                _scored_sides({"p": n["p"], "q": n["q"], "s": n["s"], "Ma": n.get("Ma"), "Ta": n.get("Ta"),
+                               "i": tid, "Mf": n.get("Mf"), "Tf": n.get("Tf")})
             )
     for b in by_book:
         by_book[b].sort(key=lambda e: (e["i"] is None, e["i"] if e["i"] is not None else 0))
@@ -1515,11 +1541,16 @@ def combined_reward(making, skill, w_make=0.65):
     return [w_make * rm[i] + (1.0 - w_make) * rs[i] for i in range(len(rm))]
 
 
-def block_uids_in(batches, coldkey_of, min_uids, min_notional=0.0):
+def block_uids_in(batches, coldkey_of, min_uids, min_notional=0.0, history=None, now_ns=None, window_ns=0):
     """The uids whose taker fills in one state form a synchronous block: per coldkey and side, the distinct taker
     uids across the books and their aggressor notional; a group with min_uids uids or more and min_notional or more
     is a block. {uid: side} for every member (the side its block took), {} when min_uids is 0, no coldkey map is
-    given, or no group reaches the bar. A uid can sit in a buy block and a sell block of the same state."""
+    given, or no group reaches the bar. A uid can sit in a buy block and a sell block of the same state.
+
+    With a burst window (window_ns above 0, a history dict carried across states and the state's clock), the group is
+    read over the coldkey's same-side taker fills of the last window_ns of states: the history holds one row per
+    state and group ([clock, uids, notional], keyed "coldkey|side"), rows older than the window leave it, and a wave
+    spread over seconds is one block whose members are the group's uids with fills in the state being read."""
     if not min_uids or coldkey_of is None:
         return {}
     groups = {}
@@ -1535,11 +1566,53 @@ def block_uids_in(batches, coldkey_of, min_uids, min_notional=0.0):
             g[0].add(int(ta))
             g[1] += float(t["p"]) * float(t["q"])
     out = {}
+    if window_ns and history is not None and now_ns is not None:
+        cut = int(now_ns) - int(window_ns)
+        for (ck, side), (uids, notional) in groups.items():
+            history.setdefault(f"{ck}|{side}", []).append([int(now_ns), sorted(uids), float(notional)])
+        for key in list(history):
+            rows = [r for r in history[key] if int(r[0]) >= cut]
+            if rows:
+                history[key] = rows
+            else:
+                history.pop(key)
+        for (ck, side), (uids, _notional) in groups.items():
+            seen, total = set(), 0.0
+            for _clock, row_uids, row_notional in history.get(f"{ck}|{side}", []):
+                seen.update(int(u) for u in row_uids)
+                total += float(row_notional)
+            if len(seen) >= int(min_uids) and total >= float(min_notional or 0.0):
+                for u in uids:
+                    out[u] = side
+        return out
     for (_ck, side), (uids, notional) in groups.items():
         if len(uids) >= int(min_uids) and notional >= float(min_notional or 0.0):
             for u in uids:
                 out[u] = side
     return out
+
+
+def net_pending_inventory(pending, book_id, uid, q, against_sign):
+    """Cancel up to ``q`` of ``uid``'s waiting rows of sign ``against_sign`` on ``book_id``, oldest first; return the
+    quantity left over (the part that opens a position rather than closing one still waiting)."""
+    rows = pending.get(book_id)
+    if not rows:
+        return q
+    left, kept = q, []
+    for release, u, sq in rows:
+        if left > 0 and u == uid and (sq > 0) == (against_sign > 0) and sq != 0:
+            take = min(left, abs(sq))
+            left -= take
+            rest = abs(sq) - take
+            if rest > 1e-12:
+                kept.append((release, u, rest if sq > 0 else -rest))
+        else:
+            kept.append((release, u, sq))
+    if kept:
+        pending[book_id] = kept
+    else:
+        pending.pop(book_id, None)
+    return left
 
 
 def release_pending_inventory(pending, book_id, binv, ts):
@@ -1560,14 +1633,36 @@ def release_pending_inventory(pending, book_id, binv, ts):
         pending.pop(book_id, None)
 
 
+def fills_applied(trades):
+    """{uid: [count, signed quantity]} of one book's trade batch as the inventory accounting reads it: s == 0 is a
+    taker buy and a maker sell, s == 1 a maker buy and a taker sell; background uids (below zero) are left out, and
+    so is a side handed on as None (a pool fill's side, a bound trader's: _scored_sides), as every accumulator skips
+    it. Both sides keep the last state's record so a parity mismatch can name the fills they disagree on."""
+    out = {}
+    for t in trades:
+        q = float(t["q"])
+        buy_taker = int(t["s"]) != 1
+        for side, signed in (("Ta", q if buy_taker else -q), ("Ma", -q if buy_taker else q)):
+            if t.get(side) is None:
+                continue
+            uid = int(t[side])
+            if uid < 0:
+                continue
+            e = out.setdefault(uid, [0, 0.0])
+            e[0] += 1
+            e[1] += signed
+    return out
+
+
 def accumulate_book_mtm(mtm, invsum, invn, inv, p_first, p_last, book_id, trades, *,
                         mtm_hist=None, invsum_hist=None, invn_hist=None,
                         drift=None, drift_hist=None, ts=None,
                         mark_state=None, mark_mode="last", mark_window=0, mark_mid=None, fill_charge="none",
                         charge_ref="mark", block_uids=None, impact_window_ns=0, pending=None,
-                        taker_window_ns=0, clock_ns=None,
+                        taker_window_ns=0, clock_ns=None, net_pending=False,
                         heldn=None, heldinv=None, helddrift=None, notional=None,
-                        heldn_hist=None, heldinv_hist=None, helddrift_hist=None, notional_hist=None):
+                        heldn_hist=None, heldinv_hist=None, helddrift_hist=None, notional_hist=None,
+                        taker_fee_weight=0.0):
     """Accumulate the drift-strip inputs for kappa-of-alpha over ONE book's ordered trade batch,
     IN PLACE and CARRIED ACROSS BATCHES (inv + p_last persist between publish intervals).
     Reconstructs, per miner, the MTM PnL path-integral (sum inv*dp), the inventory time-sum, and the
@@ -1607,6 +1702,10 @@ def accumulate_book_mtm(mtm, invsum, invn, inv, p_first, p_last, book_id, trades
             does; ``"both"`` credits the resting side at its fill price too (the spread the making leg already
             pays). Nothing under ``"last"``, where the mark is the fill. The charge is one more term of mtm, in its
             history like the marked moves, so a boundary shift and a prune carry it.
+        net_pending: a taker's fill that closes against its own fills still waiting in ``pending`` (the
+            opposite sign, this book) cancels them first, oldest first, and only the excess opens; so a block's
+            round trip inside its window is removed rather than shifted, and only a position-opening fill ever
+            waits. Off (the default) books every block fill as a waiting row, closing legs included.
     None means the first new-sim trade emits no dp, so the boundary jump never enters drift.
 
     M1 settlement-style marking (mark_mode != "last"): the marked series is a rolling reference
@@ -1717,16 +1816,34 @@ def accumulate_book_mtm(mtm, invsum, invn, inv, p_first, p_last, book_id, trades
                 wait_ns = int(impact_window_ns)
             if taker_window_ns:
                 wait_ns = max(wait_ns, int(taker_window_ns))
+        if taker_fee_weight and ta >= 0:
+            # the taker's venue fee on this fill (Tf; a rebate is negative) is the taker's own money, booked against its
+            # position's value at the weight: the skill half reads the taker net of the venue's charge, as the making
+            # half reads the maker net of its fee (making_fee_weight), each side's fee in the half that judges it
+            tf = float(t.get("Tf") or 0.0)
+            if tf:
+                c = -taker_fee_weight * tf
+                mtm[ta][book_id] = mtm[ta].get(book_id, 0.0) + c
+                if mtm_hist is not None:
+                    _hadd2(mtm_hist, ta, book_id, ts, c)
         if buyer >= 0:
-            if wait_ns and buyer == ta:
-                pending.setdefault(book_id, []).append((int(clock) + wait_ns, buyer, q))
-            else:
-                binv[buyer] = binv.get(buyer, 0.0) + q
+            q_b = q
+            if net_pending and pending is not None and buyer == ta:
+                q_b = net_pending_inventory(pending, book_id, buyer, q_b, -1)
+            if q_b > 0:
+                if wait_ns and buyer == ta:
+                    pending.setdefault(book_id, []).append((int(clock) + wait_ns, buyer, q_b))
+                else:
+                    binv[buyer] = binv.get(buyer, 0.0) + q_b
         if seller >= 0:
-            if wait_ns and seller == ta:
-                pending.setdefault(book_id, []).append((int(clock) + wait_ns, seller, -q))
-            else:
-                binv[seller] = binv.get(seller, 0.0) - q
+            q_s = q
+            if net_pending and pending is not None and seller == ta:
+                q_s = net_pending_inventory(pending, book_id, seller, q_s, 1)
+            if q_s > 0:
+                if wait_ns and seller == ta:
+                    pending.setdefault(book_id, []).append((int(clock) + wait_ns, seller, -q_s))
+                else:
+                    binv[seller] = binv.get(seller, 0.0) - q_s
         if notional is not None:
             # Filled notional at the fill price (not the marked price): the hurdle is a cost of trading.
             for u in (buyer, seller):

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Rayleigh Research <to@rayleigh.re>
 # SPDX-License-Identifier: MIT
-"""The block rule's dials are published with the other scoring dials on the neuron_info series, so the board's dials
-line and the dashboards' Scoring Config table show whether the rule runs and at what bar."""
+"""The block rule's dials are published with the other scoring dials on the neuron_info series, so the dashboards'
+Scoring Config table shows whether the rule runs and at what bar."""
 import sys
 from pathlib import Path
 

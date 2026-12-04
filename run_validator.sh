@@ -274,7 +274,8 @@ VALIDATOR_CMD="python $(pwd)/validator.py \
   ${EXTRA_VALIDATOR_ARGS:-}"
 # --kill-timeout: pm2 SIGKILLs 1600ms after the signal by default. On a stop the validator first waits
 # up to 30s for a state save, reward, report or archive compression in flight, then stops its services
-# and its event loop, so at 1600ms a stop loses the save it was writing. 60s, as the engine has.
+# and its event loop, so at 1600ms a stop loses the save it was writing. 90s: the stop save's own budget is
+# 60s from 0.6.9 (a large state's save can take tens of seconds), the engine keeps 60s.
 GENTRX_API_KEY="${GENTRX_API_KEY:-}" \
 GENTRX_VALIDATOR_S3_ENDPOINT_URL="${GENTRX_VALIDATOR_S3_ENDPOINT_URL:-}" \
 GENTRX_VALIDATOR_S3_BUCKET="${GENTRX_VALIDATOR_S3_BUCKET:-}" \
@@ -282,7 +283,7 @@ GENTRX_VALIDATOR_S3_WRITE_ACCESS_KEY="${GENTRX_VALIDATOR_S3_WRITE_ACCESS_KEY:-}"
 GENTRX_VALIDATOR_S3_WRITE_SECRET_KEY="${GENTRX_VALIDATOR_S3_WRITE_SECRET_KEY:-}" \
 GENTRX_VALIDATOR_S3_READ_ACCESS_KEY="${GENTRX_VALIDATOR_S3_READ_ACCESS_KEY:-${GENTRX_VALIDATOR_S3_WRITE_ACCESS_KEY:-}}" \
 GENTRX_VALIDATOR_S3_READ_SECRET_KEY="${GENTRX_VALIDATOR_S3_READ_SECRET_KEY:-${GENTRX_VALIDATOR_S3_WRITE_SECRET_KEY:-}}" \
-pm2 start --name=$VALIDATOR_NAME --kill-timeout 60000 bash -- -c "$VALIDATOR_CMD"
+pm2 start --name=$VALIDATOR_NAME --kill-timeout 90000 bash -- -c "$VALIDATOR_CMD"
 
 # ── C++ Simulator ─────────────────────────────────────────────────────────────
 if [ "$PRESERVE_SIMULATOR" = "0" ]; then

@@ -92,6 +92,9 @@ public:
     // the historical device-seeded behaviour, so runs without an rngSeed are unchanged.
     [[nodiscard]] static Balances fromXML(
         pugi::xml_node node, const RoundParams& roundParams, std::mt19937* rng = nullptr);
+    // How many device-seeded local wealth generators fromXML has built in this process: one per call
+    // without a stream, none with one.
+    [[nodiscard]] static uint64_t localWealthRngBuilds() noexcept;
 
 private:
     [[nodiscard]] std::vector<std::pair<OrderID, decimal_t>> settleLoan(

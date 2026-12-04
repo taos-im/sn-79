@@ -195,7 +195,19 @@ class BaseValidatorNeuron(BaseNeuron):
         self.is_running: bool = False
         self.thread: threading.Thread = None
         self.lock = asyncio.Lock()
-        bt.logging.info(f"Validator Started on net{self.config.netuid}! Address : {self.dendrite.keypair.ss58_address} | Stake : {self.metagraph.stake[self.uid]}τ | Alpha Stake : {self.subtensor.get_stake_for_hotkey(self.dendrite.keypair.ss58_address, self.config.netuid)}")
+        bt.logging.info(f"Validator Started on net{self.config.netuid}! Address : {self.dendrite.keypair.ss58_address} | Stake : {self.metagraph.stake[self.uid]}τ | Alpha Stake : {self._alpha_stake_text()}")
+
+    def _alpha_stake_text(self):
+        """The hotkey's alpha stake for the start line; a start without the chain has none to read."""
+        if self.subtensor is None:
+            return "unknown (chain offline)"
+        return self.subtensor.get_stake_for_hotkey(self.dendrite.keypair.ss58_address, self.config.netuid)
+
+    def _on_chain_restored(self):
+        """Serve the axon a start without the chain could not, once the chain answers again."""
+        _observe = getattr(getattr(self.config, 'neuron', None), 'observe', False)
+        if not self.config.neuron.axon_off and not _observe:
+            self.serve_axon()
 
     def serve_axon(self):
         """Serve axon to enable external connections and advertise the IP of the validator to allow scraping of metrics."""
@@ -291,6 +303,10 @@ class BaseValidatorNeuron(BaseNeuron):
         """
         network_trading_scores = self.scores[:self.metagraph.n]
         network_gentrx_scores = self.gentrx_scores[:self.metagraph.n]
+        # one mechanism for the simulation and the venues: the venue share blends the exchange validator's per-uid
+        # scores into the trading half before the pool allocation; at the default share of 0 nothing changes
+        from taos.im.validator.venue_combine import apply_to_trading_scores
+        network_trading_scores = apply_to_trading_scores(self, network_trading_scores)
 
         if torch.isnan(network_trading_scores).any():
             bt.logging.warning("Trading scores contain NaN values. Replacing with 0.")
@@ -380,6 +396,9 @@ class BaseValidatorNeuron(BaseNeuron):
         if mechid is None:
             mechid = 1 if getattr(self.config, 'engine', 'simulation') == 'exchange' else 0
         # Prepare weights for submission
+        # the venue vector for the one-mechanism blend is read just before the weights are built from it
+        from taos.im.validator import venue_combine
+        venue_combine.refresh_venue_scores(self)
         uint_uids, uint_weights = self.prepare_weights()
         bt.logging.info(f"`commit_reveal_weights_enabled` : {commit_reveal_weights_enabled}")
         bt.logging.info(f"`mechid` : {mechid}")

@@ -81,13 +81,17 @@ bool sendFreshRequest(
 // full timeout of the response queue without one. The wait is cut into slices and `abandon` is asked
 // between them, so a caller that is stopping is not held by a peer that will never answer; the result
 // is then nullopt. `onRetry` is told "send" or "receive" whenever the request goes out again.
+//
+// `accept`, when given, is asked about each reply: one it refuses (a late answer to an earlier request) is
+// dropped and the wait goes on to the same deadline without sending again, and `onRetry` is told "stale".
 std::optional<size_t> sendAndAwaitReply(
     PosixMessageQueue& req,
     PosixMessageQueue& res,
     size_t request,
     const std::function<bool()>& abandon,
     const std::function<void(std::string_view)>& onRetry = {},
-    std::chrono::nanoseconds slice = std::chrono::milliseconds{200});
+    std::chrono::nanoseconds slice = std::chrono::milliseconds{200},
+    const std::function<bool(size_t)>& accept = {});
 
 //-------------------------------------------------------------------------
 

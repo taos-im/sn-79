@@ -200,3 +200,24 @@ INSTANTIATE_TEST_SUITE_P(
         "ERROR_RESPONSE_DISTRIBUTED_RESET_AGENT"));
 
 //-------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------
+
+TEST(CancelNoticeReasonTest, ACancellationCarriesItsReasonWhenItHasOne)
+{
+    // A cancellation no instruction asked for reads the same as a miner's own cancel unless it says why: the price
+    // band's stop is counted from its notice, so the reason rides the cancellation's 'm'.
+    // A miner's own cancel and an IOC leftover carry none, as before.
+    const auto cancelled = [](std::string reason) {
+        auto pld = MessagePayload::create<CancelOrdersResponsePayload>(
+            std::vector{kOrder},
+            MessagePayload::create<CancelOrdersPayload>(std::vector{taosim::event::Cancellation{kOrder, 3_dec}}, kBook));
+        pld->reason = std::move(reason);
+        const Packed packed{notice("RESPONSE_DISTRIBUTED_CANCEL_ORDERS", pld)};
+        const auto entries = packed.items("c");
+        EXPECT_EQ(entries.size(), 1u);
+        return entries.empty() ? std::string{"<none>"} : entries.front().at("m").as<std::string>();
+    };
+    EXPECT_EQ(cancelled("PRICE_BAND"), "PRICE_BAND");
+    EXPECT_EQ(cancelled(""), "");
+}

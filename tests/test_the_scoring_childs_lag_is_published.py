@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """The scoring child's lag is a validator gauge: the number of states main has teed beyond the newest one the child
 has reported applying (its parity frames and its scores both name the state they were computed on). A child that
-falls behind the stream is then seen on the board before a verify happens to land on it. The lag is counted on
+falls behind the stream then shows on the gauge before a verify happens to land on it. The lag is counted on
 timestamps, not on the child's applied counter, which runs on across re-INITs while the states a snapshot covers are
 never applied."""
 import socket

@@ -160,11 +160,15 @@ void formatItem(
     fmt::format_to(
         fmt::appender{out},
         R"({{"t":{{"m":{},"j":{},"d":{},"ai":{},"ri":{},"v":{},"p":{}}},)"
-        R"("g":{{"aa":{},"ra":{},"b":{},"fs":{{"mk":{},"tk":{}}}}},"k":{}}})",
+        R"("g":{{"aa":{},"ra":{},"b":{},"fs":{{"mk":{},"tk":{},"mkb":{},"mkr":{},"tkb":{},"tkr":{}}},)"
+        R"("qs":{}}},"k":{}}})",
         trade.id(), trade.timestamp(), std::to_underlying(trade.direction()),
         trade.aggressingOrderID(), trade.restingOrderID(), trade.volume(), trade.price(),
         ctx.aggressingAgentId, ctx.restingAgentId, bookIdCanon,
-        ctx.fees.maker, ctx.fees.taker, eventId
+        ctx.fees.maker, ctx.fees.taker,
+        ctx.settlement.makerFeeBase, ctx.settlement.makerRefund,
+        ctx.settlement.takerFeeBase, ctx.settlement.takerRefund,
+        ctx.settlement.quoteSettled, eventId
     );
 }
 

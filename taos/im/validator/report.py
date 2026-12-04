@@ -23,7 +23,7 @@ from typing import Dict
 from collections import deque, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from taos.im.protocol.models import TradeInfo, MarketSimulationConfig
-from taos.im.validator.block_stats import empty_block_stats
+from taos.im.validator.block_stats import DROP_REASONS, empty_block_stats
 from taos.im.protocol.events import TradeEvent
 
 from taos.common.utils.prometheus import prometheus
@@ -31,6 +31,7 @@ from taos.im.utils import duration_from_timestamp
 from taos.im.config import debeta_dial
 from taos.im.validator.ingest_payload import kappa_maps, debeta_maps, scoring_params
 from taos.im.validator import order_stats
+from taos.im.validator.venue_scores import publishes_venue_scores, venue_scores
 from taos.im.validator import price_band
 from taos.im.validator import exchange_phases
 from taos.im.validator import queued_orders
@@ -736,6 +737,7 @@ class ReportingService:
         for _key in ('fundamental_seed_commit', 'fundamental_seed_reveal'):
             setattr(self, _key, dict(data[_key]) if isinstance(data.get(_key), dict) else None)
         self.fundamental_seed_clock = list(data.get('fundamental_seed_clock') or [])
+        self.fundamental_seed_verifier = str(data.get('fundamental_seed_verifier') or '')
         self.pending_reward_tasks = int(data.get('pending_reward_tasks') or 0)
         self.debeta_scores = {int(uid): float(v) for uid, v in (data.get('debeta_scores', {}) or {}).items()}
         self.debeta_class_summary = {int(c): dict(v) for c, v in (data.get('debeta_class_summary') or {}).items()}
@@ -975,10 +977,14 @@ CLASS_DETAIL_GAUGES = (
     ('making_otr_factor', 'otr_factor'), ('messages_per_fill', 'messages_per_fill'),
     ('skill_coverage_factor', 'coverage_factor'), ('skill_net_alpha', 'net_alpha'), ('skill_books', 'skill_books'),
     ('coverage_books', 'coverage_books'), ('present', 'present'), ('notional', 'notional'),
+    # the skill pool's own counterparty factor (what skill_pool_share pays on), beside the making side's p11_factor
+    ('skill_p11_factor', 'skill_p11_factor'),
     # both shrinkage forms of the class's skill pool (0.6.6), the empirical Bayes one shrunk within the class
     ('skill_shrunk_self', 'skill_shrunk_self'), ('skill_shrunk_eb', 'skill_shrunk_eb'),
     # the conjunction (0.6.6): two-sided resting presence near the touch within the class, published, never paid
     ('conjunction', 'conjunction'),
+    # the scoring-rule dials' paid making credit and skill factor, present only while a dial pays
+    ('making_paid', 'making_paid'), ('skill_factor', 'skill_factor'),
 )
 
 
@@ -1012,11 +1018,30 @@ def publish_agent_class_gauges(self, updates, wallet_addr, netuid, simid):
 CARRY_GAUGES = (('making', 'paid_making', 'carried_making'), ('skill', 'paid_skill', 'carried_skill'))
 
 
+def publish_venue_gauges(self, updates, wallet_addr, netuid, simid):
+    """The one-mechanism blend's state (0.6.9): the venue share in force, whether the last weight cycle used the venue
+    vector, whether it fell back and the vector's age and round, as validator gauges: the venue's share of pay, the
+    scores' age and a fallback, read live. Before any weight cycle, the share alone at its default."""
+    info = getattr(self, 'venue_combine_info', None)
+    coll = self.prometheus_validator_gauges
+    if not info:
+        for name, v in (('venue_share', 0.0), ('venue_used', 0.0), ('venue_fallback', 0.0)):
+            updates.append((coll, v, wallet_addr, netuid, simid, name))
+        return
+    updates.append((coll, float(info.get('share') or 0.0), wallet_addr, netuid, simid, 'venue_share'))
+    updates.append((coll, 1.0 if info.get('used') else 0.0, wallet_addr, netuid, simid, 'venue_used'))
+    updates.append((coll, 1.0 if info.get('fallback') else 0.0, wallet_addr, netuid, simid, 'venue_fallback'))
+    if info.get('age_s') is not None:
+        updates.append((coll, float(info['age_s']), wallet_addr, netuid, simid, 'venue_age_s'))
+    if info.get('round') is not None:
+        updates.append((coll, float(info['round']), wallet_addr, netuid, simid, 'venue_round'))
+
+
 def publish_carry_gauges(self, updates, wallet_addr, netuid, simid):
     """While a class that lost books carries its standing through the run-boundary handover (0.6.8): the weight w
     this scoring paid the carried shares at, as class gauge handover_w, and per uid the shares paid and the shares
-    carried (agent_class_gauges paid_* and carried_*, zeros left out), so the board's carry line
-    reads the carry bound live. Nothing outside a carry, so the scrape grows
+    carried (agent_class_gauges paid_* and carried_*, zeros left out), so the carry bound can be
+    read live. Nothing outside a carry, so the scrape grows
     only for the lookback one runs."""
     coll = getattr(self, 'prometheus_agent_class_gauges', None)
     for name, c in (getattr(self, 'debeta_carry', None) or {}).items():
@@ -1136,7 +1161,9 @@ def round_block_gauges(ms) -> list:
         ("stp_cancels", ms.get('stp_cancels', 0)),
         ("fills", ms.get('fills', 0)),
         ("dropped", ms.get('dropped', 0)),
-    ]
+        ("sent_rounds", ms.get('sent_rounds', 0)),
+        ("answer_states", ms.get('answer_states', 0)),
+    ] + [(f"dropped_{reason}", ms.get(f'dropped_{reason}', 0)) for reason in DROP_REASONS]
 
 
 def fundamental_seed_gauges(self) -> list:
@@ -1165,6 +1192,10 @@ def fundamental_seed_info(self) -> list:
     if isinstance(reveal, dict) and reveal.get('secret'):
         out.append(("reveal", {"run": str(reveal.get('run', '')), "commit": str(reveal.get('commit', '')),
                                "secret": str(reveal['secret'])}))
+    # which verifier checks the beacons' signatures: the chainlayer's, the pure-Python fallback, or none
+    verifier = getattr(self, 'fundamental_seed_verifier', None)
+    if verifier:
+        out.append(("verifier", {"name": str(verifier)}))
     return out
 
 
@@ -1183,6 +1214,12 @@ def accounting_gauges(main_times, service_times) -> list:
         out += [("service_accounting_wall_mean", sum(service) / len(service)),
                 ("service_accounting_wall_p95", round_quantile(service, 0.95))]
     return out
+
+
+def _publishes_venue(self) -> bool:
+    """An exchange validator (its simulation carries no block_count) publishes its venue scores unless it observes."""
+    mode = "simulation" if hasattr(self.simulation, "block_count") else "exchange"
+    return publishes_venue_scores(mode, bool(getattr(getattr(self.config, "neuron", None), "observe", False)))
 
 
 def round_timing_gauges(self) -> list:
@@ -1239,6 +1276,11 @@ def publish_validator_gauges(self: ReportingService):
         self.prometheus_validator_gauges.labels(wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid, sim_id=self.simulation.simulation_id, validator_gauge_name=_name).set(float(_value))
     for _name, _value in fundamental_seed_gauges(self):
         self.prometheus_validator_gauges.labels(wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid, sim_id=self.simulation.simulation_id, validator_gauge_name=_name).set(float(_value))
+    if _publishes_venue(self):
+        for _name, _value in (("venue_score_round", getattr(self, "step", 0)),
+                              ("venue_score_block", getattr(self, "current_block", 0)),
+                              ("venue_score_ts", time.time())):
+            self.prometheus_validator_gauges.labels(wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid, sim_id=self.simulation.simulation_id, validator_gauge_name=_name).set(float(_value or 0))
     # booked fill sides whose uid's notice carries another fee, or no notice (trade.capture_fee_disagreements)
     _fee_check = getattr(self, "capture_fee_check", None) or {}
     for _name, _value in (("capture_fee_disagreements", _fee_check.get("total", 0)),
@@ -1281,8 +1323,9 @@ def publish_validator_gauges(self: ReportingService):
         # clock, inside every window and never pruned; the first gauge is that distance (0 when clean), the
         # other two count the repairs (the load-time rebase and the first-update recovery). The last two count
         # the resumes to an engine checkpoint, reloaded from the validator's snapshot there or re-opened without one.
+        # The last two count the states handed twice and the states never seen (a validator one state behind).
         for _gauge in ("history_stamp_ahead_ns", "run_changes_recovered", "histories_rebased_at_load",
-                       "resumes_restored", "resumes_unrestored"):
+                       "resumes_restored", "resumes_unrestored", "states_repeated", "states_skipped"):
             self.prometheus_validator_gauges.labels(
                 wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid,
                 sim_id=self.simulation.simulation_id, validator_gauge_name=_gauge,
@@ -1313,8 +1356,9 @@ def publish_queued_order_gauges(self: ReportingService) -> None:
         ).set(float(_value or 0))
 
 def publish_price_band_gauges(self: ReportingService) -> None:
-    """What the price band cut and refused, as totals since the process started (price_band.py):
-    price_band_cuts, price_band_cut_closes and price_band_refusals. Nothing before the first response with a band list."""
+    """What the price band cut and refused, as totals since the process started (price_band.py): the exchange's
+    price_band_cuts, price_band_cut_closes and price_band_refusals after the first response with a band list, and the
+    simulation's price_band_sim_refusals and price_band_sim_cuts after the first batch of forwarded notices."""
     for _key, _value in (getattr(self, 'price_band', None) or {}).items():
         self.prometheus_validator_gauges.labels(
             wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid,
@@ -1932,6 +1976,8 @@ def report_worker(validator_data: Dict, state_data: Dict) -> Dict:
                 # legs above, and the gauge loop and the miners table read them by these keys
                 'making_realized': kappa_values.get('making_realized') if kappa_values else None,
                 'making_captured': kappa_values.get('making_captured') if kappa_values else None,
+                'making_paid': kappa_values.get('making_paid') if kappa_values else None,
+                'skill_factor': kappa_values.get('skill_factor') if kappa_values else None,
                 'making_basis': kappa_values.get('making_basis') if kappa_values else None,
                 'skill_raw': kappa_values.get('skill_raw') if kappa_values else None,
                 'skill_rank': kappa_values.get('skill_rank') if kappa_values else None,
@@ -1945,6 +1991,8 @@ def report_worker(validator_data: Dict, state_data: Dict) -> Dict:
                 'skill_books_kept': kappa_values.get('skill_books_kept') if kappa_values else None,
                 'skill_mark_alt': kappa_values.get('skill_mark_alt') if kappa_values else None,
                 'skill_net_alpha_mark_alt': kappa_values.get('skill_net_alpha_mark_alt') if kappa_values else None,
+                'skill_mark_closeout': kappa_values.get('skill_mark_closeout') if kappa_values else None,
+                'skill_net_alpha_mark_closeout': kappa_values.get('skill_net_alpha_mark_closeout') if kappa_values else None,
                 'skill_shrunk_self': kappa_values.get('skill_shrunk_self') if kappa_values else None,
                 'skill_shrunk_eb': kappa_values.get('skill_shrunk_eb') if kappa_values else None,
                 'maker_notional_two_sided': kappa_values.get('maker_notional_two_sided') if kappa_values else None,
@@ -2032,6 +2080,7 @@ async def report(self: ReportingService) -> None:
         publish_capture_settle_gauges(self, updates, wallet_addr, netuid, simid)
         publish_agent_class_gauges(self, updates, wallet_addr, netuid, simid)
         publish_carry_gauges(self, updates, wallet_addr, netuid, simid)
+        publish_venue_gauges(self, updates, wallet_addr, netuid, simid)
         bt.logging.debug(f"Simulation metrics collected ({time.time()-start:.4f}s).")
 
         has_new_trades = False
@@ -2455,9 +2504,15 @@ async def report(self: ReportingService) -> None:
         self.prometheus_miners.clear()
         self.prometheus_miner_identity.clear()
         start = time.time()
+        _venue = None
+        _raw = getattr(self, "scores", None) if _publishes_venue(self) else None
+        if _raw is not None:
+            _venue = venue_scores(_raw, list(_raw) if hasattr(_raw, "get") else range(len(_raw)))
         for agentId in miner_metrics:
             m = miner_metrics[agentId]
             _orders = _order_totals.get(agentId) or order_stats.NO_ORDERS
+            if _venue is not None:
+                updates.append((miner_gauges, _venue.get(agentId, 0.0), wallet_addr, netuid, simid, agentId, "venue_score"))
             for _name, _value in _orders.items():
                 updates.append((miner_gauges, _value, wallet_addr, netuid, simid, agentId, _name))
 
@@ -2545,6 +2600,9 @@ async def report(self: ReportingService) -> None:
                            # the alternative mark's skill (0.6.5): judged on live data before a change of mark pays
                            ('skill_mark_alt', 'debeta_skill_mark_alt'),
                            ('skill_net_alpha_mark_alt', 'debeta_skill_net_alpha_mark_alt'),
+                           # the close-out mark's skill: a position at its close-out against the book
+                           ('skill_mark_closeout', 'debeta_skill_mark_closeout'),
+                           ('skill_net_alpha_mark_closeout', 'debeta_skill_net_alpha_mark_closeout'),
                            # both shrinkage forms beside the present skill (0.6.6): the aggregation is chosen on them
                            ('skill_shrunk_self', 'debeta_skill_shrunk_self'),
                            ('skill_shrunk_eb', 'debeta_skill_shrunk_eb'),
@@ -2562,6 +2620,8 @@ async def report(self: ReportingService) -> None:
                            ('making_otr_factor', 'debeta_making_otr_factor'),
                            ('messages_per_fill', 'debeta_messages_per_fill'),
                            ('dust_takes', 'debeta_dust_takes'), ('dust_makes', 'debeta_dust_makes'),
+                           # the scoring-rule dials' paid making credit and skill factor, while a dial pays
+                           ('making_paid', 'debeta_making_paid'), ('skill_factor', 'debeta_skill_factor'),
                            ('dust_take_share', 'debeta_dust_take_share'),
                            ('skill_net_alpha', 'debeta_skill_net_alpha'),
                            ('notional', 'debeta_notional'),

@@ -3,7 +3,7 @@
 """0.6.5's --neuron.reuse_connections keeps the query process's dendrite, and with it the miners' connections, across
 rounds. That process parses its own command line, so the switch only takes effect if the validator passes it there
 and the process's parser takes it; without both the child reads it unset and opens fresh connections every round,
-whatever the validator was started with (found on the test bed: no kept connection in any round)."""
+whatever the validator was started with."""
 import argparse
 import inspect
 import shlex

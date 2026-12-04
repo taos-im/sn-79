@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <taosim/simulation/multiasset/MultiAssetSimulationOrchestrator.hpp>
+#include <taosim/message/ExchangeOriginated.hpp>
 
 #include <MultiBookExchangeAgent.hpp>
 #include <Simulation.hpp>
@@ -221,6 +222,35 @@ struct StepWallClock
     }
 };
 
+namespace
+{
+
+// The validator's answer in the responses SHM, mapped and unpacked. The mapping is kept with the unpacked object, whose
+// strings may point into it.
+struct ValidatorAnswer
+{
+    bipc::shared_memory_object shm;
+    bipc::mapped_region region;
+    msgpack::object_handle oh;
+};
+
+std::optional<ValidatorAnswer> readValidatorAnswer(size_t bytes)
+{
+    ValidatorAnswer answer;
+    answer.shm = bipc::shared_memory_object{
+        bipc::open_only, SimulationManager::s_remoteResponsesShmName.data(), bipc::read_write};
+    answer.region = bipc::mapped_region{answer.shm, bipc::read_write};
+    try {
+        answer.oh = msgpack::unpack(std::bit_cast<const char*>(answer.region.get_address()), bytes);
+    } catch (const std::exception& e) {
+        fmt::println("Error unpacking validator responses: {}", e.what());
+        return std::nullopt;
+    }
+    return answer;
+}
+
+}  // namespace
+
 void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadableStream> packed)
 {
     const auto& sims = impl.simulations;
@@ -251,14 +281,32 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
     // A STOP IS HONOURED WHILE NO VALIDATOR ANSWERS. A stop is acted on at the step's barrier, after
     // this wait, and a validator that has stopped never answers, so without this the engine waits
     // here until it is killed and writes no shutdown checkpoint. The step then goes unanswered.
+    //
+    // AN ANSWER NAMING ANOTHER STATE IS DROPPED. After a reply timeout the state goes out again; a validator that
+    // answered the original then answers the resend too, and taking that second answer as the next state's put the
+    // validator one state behind for good (a state answered twice, the next never read). The answer names the state
+    // it answers ("answers"); one naming another is dropped and the wait goes on.
+    const Timestamp published = sims.front()->currentTimestamp();
+    std::optional<ValidatorAnswer> answer;
     const auto resByteSize = ipc::sendAndAwaitReply(
         *impl.validatorReqQueue, *impl.validatorResQueue, stream.size(),
         [] { return stopRequested(); },
         [](std::string_view what) {
+            if (what == "stale") return;
             fmt::println("{} /{} timed out, retrying...",
                 what == "send" ? "Sending to" : "Receive from",
                 what == "send" ? SimulationManager::s_validatorReqMessageQueueName
                                : SimulationManager::s_validatorResMessageQueueName);
+        },
+        std::chrono::milliseconds{200},
+        [&](size_t bytes) {
+            answer = readValidatorAnswer(bytes);
+            if (answer && !taosim::simulation::answersState(answer->oh.get(), published)) {
+                fmt::println("Dropped a validator answer to another state; waiting for the answer to {}", published);
+                answer.reset();
+                return false;
+            }
+            return true;
         });
     if (!resByteSize) {
         fmt::println("Stop requested while waiting for the validator; this step goes unanswered");
@@ -268,19 +316,8 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
     for (const auto& sim : sims) {
         sim->exchange()->accountsDelivered();
     }
-
-    bipc::shared_memory_object shmRes{
-        bipc::open_only, SimulationManager::s_remoteResponsesShmName.data(), bipc::read_write};
-    bipc::mapped_region resRegion{shmRes, bipc::read_write};
-
-    msgpack::object_handle oh;
-    try {
-        oh = msgpack::unpack(std::bit_cast<const char*>(resRegion.get_address()), *resByteSize);
-    } catch (const std::exception& e) {
-        fmt::println("Error unpacking validator responses: {}", e.what());
-        return;
-    }
-    const msgpack::object obj = oh.get();
+    if (!answer) return;
+    const msgpack::object obj = answer->oh.get();
     wall.tParse = StepWallClock::clock::now();
 
     // Source/target names are taken from the leading realization; the proxy and
@@ -305,6 +342,7 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
             throw taosim::serialization::MsgPackError{};
         }
         taosim::simulation::checkInstructionDelay(*delay, maxInstructionDelay);
+        taosim::message::refuseExchangeOriginated(type);
         MessagePayload::Ptr payload;
         for (const auto& [k, val] : o.via.map) {
             if (k.as<std::string_view>() == "payload") {

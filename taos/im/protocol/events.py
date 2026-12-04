@@ -109,6 +109,10 @@ class FinanceEvent(SimulationEvent):
             case "RDPOM" | "ERDPOM":
                 json['r'] = OrderCurrency(json['r'])
                 return MarketOrderPlacementEvent.model_construct(**json)
+            case "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER":
+                return ReplaceRejectionEvent.from_json(json)
+            case "ERDRO":
+                return ReplaceRejectionEvent.model_construct(**json)
             case "EVENT_TRADE":
                 return TradeEvent.from_json(json)
             case "ET":
@@ -143,6 +147,8 @@ class FinanceEvent(SimulationEvent):
                 return SimulationEndEvent.model_construct(**json)
             case "EPB":
                 return PriceBandEvent.model_construct(**json)
+            case "EDA":
+                return InstructionDroppedEvent.model_construct(**json)
 
 class SimulationStartEvent(FinanceEvent):
     """
@@ -347,6 +353,90 @@ class MarketOrderPlacementEvent(OrderPlacementEvent):
     def __str__(self):
         return f"{'PLACED' if self.success else 'FAILED TO PLACE'} {'BUY ' if self.side == 0 else 'SELL'} MARKET ORDER{' #'+str(self.orderId) if self.orderId else ''}{' ('+str(self.clientOrderId)+')' if self.clientOrderId else ''} FOR {f'{1+self.leverage}x' if self.leverage > 0 else ''}{self.quantity}{'' if self.currency==OrderCurrency.BASE else ' QUOTE'} AT {duration_from_timestamp(self.timestamp)} (T={self.timestamp}){' : ' + self.message if not self.success else ''}"
         
+class ReplaceRejectionEvent(FinanceEvent):
+    """
+    Represents a refused replace (REPLACE_ORDER): the engine moved nothing, so the order named still rests unchanged.
+    A replace that succeeds is told as the cancel of the old order and the placement of the replacement instead.
+
+    Attributes:
+        bookId (int | None): The book the replace named.
+        orderId (int | None): The order the replace named, which still rests.
+        clientOrderId (int | None): The replacement's client-assigned ID.
+        side (int | None): The side the replace named (0=BID, 1=ASK).
+        quantity (float | None): The replacement's size.
+        price (float | None): The replacement's price.
+        message (str): Why it was refused: ORDER_NOT_FOUND (the order is gone or not the sender's), REPLACE_MISMATCH
+            (another book or side), or the replacement's own placement refusal.
+    """
+    y : Literal['ERDRO'] = Field(alias="type", default='ERDRO')
+    b : int | None = Field(alias="bookId", default=None)
+    o : int | None = Field(alias="orderId", default=None)
+    c : int | None = Field(alias="clientOrderId", default=None)
+    s : int | None = Field(alias="side", default=None)
+    q : float | None = Field(alias="quantity", default=None)
+    p : float | None = Field(alias="price", default=None)
+    m : str = Field(alias="message", default="")
+
+    @property
+    def bookId(self) -> int | None:
+        """Readable accessor for wire field ``b``."""
+        return self.b
+
+    @property
+    def orderId(self) -> int | None:
+        """Readable accessor for wire field ``o``: the order that still rests."""
+        return self.o
+
+    @property
+    def clientOrderId(self) -> int | None:
+        """Readable accessor for wire field ``c``."""
+        return self.c
+
+    @property
+    def side(self) -> int | None:
+        """Readable accessor for wire field ``s``."""
+        return self.s
+
+    @property
+    def quantity(self) -> float | None:
+        """Readable accessor for wire field ``q``."""
+        return self.q
+
+    @property
+    def price(self) -> float | None:
+        """Readable accessor for wire field ``p``."""
+        return self.p
+
+    @property
+    def message(self) -> str:
+        """Readable accessor for wire field ``m``."""
+        return self.m
+
+    @property
+    def success(self) -> bool:
+        """Always False: a replace that succeeds is told by its cancel and placement notices."""
+        return False
+
+    @classmethod
+    def from_json(self, json : dict):
+        """The engine's refusal of a replace, in the form the state update carries."""
+        if json['type'] == 'ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER':
+            request = json['payload']['payload']['requestPayload']
+            return ReplaceRejectionEvent.model_construct(
+                type=abbreviate(json['type']), timestamp=json['timestamp'], agentId=json['payload']['agentId'],
+                bookId=request.get('bookId'), orderId=request.get('orderId'),
+                clientOrderId=request.get('clientOrderId'), side=request.get('direction'),
+                quantity=request.get('volume'), price=request.get('price'),
+                message=json['payload']['payload']['errorPayload']['message'],
+            )
+
+    def __str__(self):
+        client = f" ({self.clientOrderId})" if self.clientOrderId else ""
+        return (f"FAILED TO REPLACE ORDER #{self.orderId}{client}"
+                f" WITH {'BUY' if self.side == 0 else 'SELL'} {self.quantity}@{self.price}"
+                f" AT {duration_from_timestamp(self.timestamp)} (T={self.timestamp}) : {self.message}")
+
+
 class OrderCancellationEvent(BaseModel):
     """
     Represents cancellation of a single order.
@@ -1010,3 +1100,55 @@ class PriceBandEvent(FinanceEvent):
         ids = (f" #{self.o}" if self.o else "") + (f" (CLIENT ID {self.c})" if self.c is not None else "")
         return (f"{'BUY ' if self.s == 0 else 'SELL'} {what}{ids} CUT AT THE PRICE BAND : {self.v} NOT FILLED "
                 f"({self.m})")
+
+
+class InstructionDroppedEvent(FinanceEvent):
+    """
+    An instruction the validator dropped at admission, before the engine saw it: a delay past the
+    bound, a (uid, book) at or over the volume cap, past the per-book cap, a book the run has not, or a whole
+    response voided for an agent id that is not the miner's or a reset. Told with the next state update.
+
+    Attributes:
+        bookId (int | None): The book the instruction named; None for a voided response.
+        instructionType (str | None): The instruction's type, e.g. 'PLACE_ORDER_LIMIT'; None for a voided response.
+        reason (str): 'delay_bound', 'volume_cap', 'per_book_cap', 'invalid_book', 'agent_id' or 'reset'.
+        count (int): The instructions the notice covers: 1, or the voided response's.
+        round (int | None): The validator's round the instructions were sent for.
+    """
+    y : Literal['EDA'] = Field(alias="type", default='EDA')
+    b : int | None = Field(alias="bookId", default=None)
+    k : str | None = Field(alias="instructionType", default=None)
+    m : str = Field(alias="reason")
+    n : int = Field(alias="count", default=1)
+    r : int | None = Field(alias="round", default=None)
+
+    @property
+    def bookId(self) -> int | None:
+        """Readable accessor for wire field ``b``."""
+        return self.b
+
+    @property
+    def instructionType(self) -> str | None:
+        """Readable accessor for wire field ``k``."""
+        return self.k
+
+    @property
+    def reason(self) -> str:
+        """Readable accessor for wire field ``m``."""
+        return self.m
+
+    @property
+    def count(self) -> int:
+        """Readable accessor for wire field ``n``."""
+        return self.n
+
+    @property
+    def round(self) -> int | None:
+        """Readable accessor for wire field ``r``."""
+        return self.r
+
+    def __str__(self):
+        if self.k is None:
+            return f"RESPONSE VOIDED AT ADMISSION : {self.n} INSTRUCTION(S) DROPPED ({self.m})"
+        book = f" ON BOOK {self.b}" if self.b is not None else ""
+        return f"{self.k}{book} DROPPED AT ADMISSION ({self.m})"

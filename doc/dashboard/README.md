@@ -107,6 +107,10 @@ The first config table displays the parameters that govern how miners are scored
 - **Making Horizon (s)** - Simulation seconds after a fill at which its realized spread is read for markout quality.
 
 - **Making Fee Weight** - The share of each maker fee netted from the maker's captured and realized spread on that fill (a rebate adds); 0 books the gross spread.
+- **Skill Fee Weight** - The share of each taker fee booked into the taker's mark-to-market on that fill (a rebate adds), so the skill half reads a taker's position net of the venue's charge; 0 books the gross position.
+- **Block Min Uids** - A synchronous block: this many or more uids of one coldkey taking on the same side within one state across the books. The block's members earn nothing on the block's own impact; a single uid is never a block, and 0 disables the rule.
+- **Block Min Notional** - The aggressor notional (quote) a synchronous block also needs across its fills in the state; 0 takes any size.
+- **Block Impact Window** - How long after a synchronous block its members' block fills stay out of their marked inventory, in simulated seconds.
 
 - **Tether Multiple** - `k` in the tether on miner-sourced making credit: a maker's credit is scaled by (background + min(miner-sourced, k x background)) / total.
 
@@ -117,6 +121,7 @@ The first config table displays the parameters that govern how miners are scored
 - **Skill Hurdle (bps)** - Absolute skill hurdle in basis points of the agent's filled notional on a book; a book's alpha counts toward skill only above it.
 
 - **Skill Share EMA** - 1: the skill half's share passes the same track-record EMA as the making term before allocation; 0: it is smoothed only after allocation.
+- **Venue Share** - The share of the trading weights taken from the exchange validator's per-uid venue scores, blended with the simulation's weights; 0 sets the simulation's weights alone.
 
 ### Simulation Config
 

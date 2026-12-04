@@ -6,8 +6,10 @@
 
 #include <taosim/accounting/AccountRegistry.hpp>
 #include <taosim/accounting/Loan.hpp>
+#include <taosim/matching/FeeAccount.hpp>
 #include <taosim/matching/FeePolicyWrapper.hpp>
 #include <taosim/matching/OrderPlacementValidator.hpp>
+#include <taosim/matching/Settlement.hpp>
 
 #include <map>
 #include <memory>
@@ -88,6 +90,11 @@ public:
     [[nodiscard]] accounting::AccountRegistry& accounts() noexcept;
 
     [[nodiscard]] OrderResult handleOrder(const OrderDesc& orderDesc);
+    // handleOrder in two steps, for a replace: the check alone, which moves nothing, and the
+    // reservation of an order the check passed, made after the order it replaces is cancelled.
+    [[nodiscard]] OrderPlacementValidator::ExpectedResult validateOrder(const OrderDesc& orderDesc);
+    [[nodiscard]] OrderResult commitOrder(
+        const OrderDesc& orderDesc, const OrderPlacementValidator::Result& validationResult);
     void handleCancelOrder(const CancelOrderDesc& cancelDesc);
     bool handleClosePosition(const ClosePositionDesc& closeDesc);
     // The size of the market order that closes `loan`. A partial close sends `volumeToClose`. A full close,
@@ -99,7 +106,7 @@ public:
         AgentId agentId,
         const accounting::Loan& loan,
         std::optional<decimal_t> volumeToClose = {}) const;
-    Fees handleTrade(const TradeDesc& tradeDesc);
+    TradeSettlement handleTrade(const TradeDesc& tradeDesc);
     // A called position's agent is told once that its margin call could not be placed. True for the first
     // refusal since the position was called, its call last filled or its entry went; false after that.
     [[nodiscard]] bool firstMarginCallRefusal(AgentId agentId, BookId bookId, OrderID loanId);
@@ -110,10 +117,13 @@ public:
     [[nodiscard]] auto&& marginBuys(this auto&& self) noexcept { return self.m_marginBuy; }
     [[nodiscard]] auto&& marginSells(this auto&& self) noexcept { return self.m_marginSell; }
     [[nodiscard]] FeePolicyWrapper* feePolicy() const noexcept { return m_feePolicy.get(); };
+    // What the fills charged in fees and paid in rebates and refunds, held by the exchange.
+    [[nodiscard]] auto&& feeAccount(this auto&& self) noexcept { return self.m_feeAccount; }
 
 private:
     MultiBookExchangeAgent* m_exchange;
     std::unique_ptr<FeePolicyWrapper> m_feePolicy;
+    FeeAccount m_feeAccount;
     MarginCallContainer m_marginBuy;
     MarginCallContainer m_marginSell;
     std::set<std::tuple<AgentId, BookId, OrderID>> m_refusedMarginCalls;

@@ -30,12 +30,14 @@ publishes its state beside the others.
   only what it adds (offmain_build.py); off, main builds them, as before.
 - reward_in_wait: a state's accounting starts once the query is sent, only after its pre-request work ran there, and
   its boundary scoring waits for the forward's end; off, the reward starts after the forward. It goes on with
-  `echo reward_in_wait >> ~/.taos/levers_on` and needs prereq_in_wait on."""
+  `echo reward_in_wait >> ~/.taos/levers_on` and needs prereq_in_wait on.
+- push_deltas: the push to the data service carries only the account entries changed since the push before it, once
+  the service has answered that it applied one (delta_push.py); off, every push carries every account, as before."""
 import os
 import time
 
 LEVERS = ("push_in_wait", "pack_shared", "account_deltas", "prereq_in_wait")
-OPT_IN = ("offmain_build", "reward_in_wait")
+OPT_IN = ("offmain_build", "reward_in_wait", "push_deltas")
 CHECK_S = 2.0
 FILE = os.path.expanduser(os.environ.get("TAOS_LEVERS_FILE") or "~/.taos/levers_off")
 ON_FILE = os.path.expanduser(os.environ.get("TAOS_LEVERS_ON_FILE") or "~/.taos/levers_on")

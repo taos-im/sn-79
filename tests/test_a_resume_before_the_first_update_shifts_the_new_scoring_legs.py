@@ -51,7 +51,7 @@ def test_the_next_update_after_such_a_start_still_runs():
     tss.update_trade_volumes(v, tss._state(1 * tss._S, [(1, 2, 0, 2.0, 100.0, 0)]))
 
 
-@pytest.mark.parametrize("init", ["init_alt_mark_state", "init_liquidity_state"])
+@pytest.mark.parametrize("init", ["init_alt_mark_state", "init_liquidity_state", "init_closeout_mark_state"])
 def test_the_initialisers_leave_existing_state_alone(init):
     v = tss._fresh_main()
     for st in tss._ROUNDS:

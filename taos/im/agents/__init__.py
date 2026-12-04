@@ -45,7 +45,9 @@ except ImportError:
     class ExchangeOrderCurrency:  # type: ignore[no-redef]
         ALPHA = None  # only referenced inside the exchange-mode market_order branch
 from taos.im.protocol.events import *
+from taos.im.protocol.events import ReplaceRejectionEvent
 from taos.im.protocol.models import *
+from taos.im.protocol.models import STP, TimeInForce
 from taos.im.utils import duration_from_timestamp, timestamp_from_duration, format_timestamp
 
 @dataclass
@@ -490,6 +492,49 @@ class UnifiedAgentResponse:
                 cancellations=[_SimC(orderId=oid, volume=v) for oid, v in zip(order_ids, vols)],
             ))
 
+    def replace_order(
+        self,
+        book_id,
+        order_id,
+        direction,
+        quantity: float,
+        price: float,
+        delay: int = 0,
+        clientOrderId=None,
+        stp=STP.CANCEL_OLDEST,
+        postOnly: bool = False,
+        timeInForce=TimeInForce.GTC,
+        expiryPeriod=None,
+        allowPartial: bool = True,
+    ) -> None:
+        """Queue a replace of a resting limit order: the engine cancels it and places the replacement in one step, or
+        moves nothing (FinanceAgentResponse.replace_order has the full contract).
+
+        Args:
+            book_id: Book of the order to replace; the replacement goes on the same book.
+            order_id: The resting order to replace.
+            direction: Its side; the replacement is on the same side.
+            quantity: The replacement's size.
+            price: The replacement's price.
+            delay (int): Engine-side ordering key within the batch.
+
+        Both mechanisms: in exchange mode the replacement keeps the old order's delegate and loan settlement.
+        """
+        if self._exchange_mode:
+            from taos.im.protocol.exchange.instructions import ReplaceOrderInstruction as _Xch
+            self.instructions.append(_Xch(
+                agentId=self.agent_id, delay=delay, bookId=book_id, orderId=order_id, direction=direction,
+                quantity=quantity, price=price, clientOrderId=clientOrderId, stp=stp, postOnly=postOnly,
+                timeInForce=timeInForce, expiryPeriod=expiryPeriod, allow_partial=allowPartial,
+            ))
+            return
+        from taos.im.protocol.instructions import ReplaceOrderInstruction
+        self.instructions.append(ReplaceOrderInstruction(
+            agentId=self.agent_id, delay=delay, bookId=book_id, orderId=order_id, direction=direction,
+            quantity=quantity, price=price, clientOrderId=clientOrderId, stp=stp, postOnly=postOnly,
+            timeInForce=timeInForce, expiryPeriod=expiryPeriod, allow_partial=allowPartial,
+        ))
+
     def close_position(self, book_id, order_id, quantity=None, delay: int = 0) -> None:
         """Queue a position close.
 
@@ -841,6 +886,15 @@ class FinanceAgentBase(SimulationAgent):
             self.event_history[state.dendrite.hotkey] (AgentEventHistory | None)
         """
         self.event_lookback_minutes = getattr(self.config, "event_lookback_minutes", 60)
+        # rows older than the lookback window are skipped before any event is built: the logs hold a run's whole
+        # life and a restart at 256 books read every row into objects first
+        since_ns = int(state.timestamp) - int(self.event_lookback_minutes) * 60 * 1_000_000_000
+
+        def _inside(row) -> bool:
+            try:
+                return timestamp_from_duration(row["timestamp"]) >= since_ns
+            except Exception:
+                return True
 
         base_dir = self.simulation_output_dir(state)
 
@@ -850,6 +904,8 @@ class FinanceAgentBase(SimulationAgent):
                 with open(path, newline="") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
+                        if not _inside(row):
+                            continue
                         try:
                             if row['price']:
                                 ev = LimitOrderPlacementEvent(
@@ -892,6 +948,8 @@ class FinanceAgentBase(SimulationAgent):
                 with open(path, newline="") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
+                        if not _inside(row):
+                            continue
                         try:
                             ev = OrderCancellationEvent(
                                 t=timestamp_from_duration(row["timestamp"]),
@@ -912,6 +970,8 @@ class FinanceAgentBase(SimulationAgent):
                 with open(path, newline="") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
+                        if not _inside(row):
+                            continue
                         try:
                             ev = TradeEvent(
                                 timestamp=timestamp_from_duration(row["timestamp"]),
@@ -1139,6 +1199,8 @@ class FinanceAgentBase(SimulationAgent):
                             self.log_order_event(event, state)
                         case "ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_LIMIT" | "ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET" | "ERDPOL" | "ERDPOM":
                             self.onOrderRejected(event)
+                        case "ERDRO" | "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER":
+                            self.onReplaceRejected(event)
                         case "RESPONSE_DISTRIBUTED_CANCEL_ORDERS" | "RDCO":
                             for cancellation in event.cancellations:
                                 self.onOrderCancelled(cancellation)
@@ -1248,6 +1310,22 @@ class FinanceAgentBase(SimulationAgent):
             case _:
                 pass
 
+    def onReplaceRejected(self, event : ReplaceRejectionEvent) -> None:
+        """
+        Handler for a refused replace (an ERDRO notice): the engine moved nothing, so the order the replace named
+        still rests unchanged. The reason is `event.message`: ORDER_NOT_FOUND (the order is gone or not yours),
+        REPLACE_MISMATCH (another book or side) or the replacement's own placement refusal. A replace that succeeds
+        is told through onOrderCancelled for the old order and onOrderAccepted for the replacement instead.
+        To be implemented by subclasses; the default does nothing.
+
+        Args:
+            event (taos.im.protocol.events.ReplaceRejectionEvent): The refusal, naming the order that still rests.
+
+        Returns:
+            None
+        """
+        pass
+
     def onOrderCancelled(self, event : OrderCancellationEvent) -> None:
         """
         Handler for event where order is cancelled in the simulator.  To be implemented by subclasses.
@@ -1303,6 +1381,20 @@ class FinanceAgentBase(SimulationAgent):
 
         Args:
             event (PriceBandEvent): The cut, with its book, side, ids, the volume not filled and the kind.
+
+        Returns:
+            None
+        """
+        pass
+
+    def onInstructionDropped(self, event : InstructionDroppedEvent) -> None:
+        """
+        Handler for an instruction the validator dropped at admission, before the engine saw it: a delay past the
+        bound, a book at or over the volume cap, past the per-book cap, a book the run has not, or a whole response
+        voided. Told with the next state update; see InstructionDroppedEvent.
+
+        Args:
+            event (InstructionDroppedEvent): The drop, with its book, instruction type, reason, count and round.
 
         Returns:
             None
@@ -1672,6 +1764,8 @@ class FinanceAgent(FinanceAgentBase):
                         self.onOrderAccepted(event)
                     case "ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_LIMIT" | "ERROR_RESPONSE_DISTRIBUTED_PLACE_ORDER_MARKET" | "ERDPOL" | "ERDPOM":
                         self.onOrderRejected(event)
+                    case "ERDRO" | "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER":
+                        self.onReplaceRejected(event)
                     case "RESPONSE_DISTRIBUTED_CANCEL_ORDERS" | "RDCO":
                         for cancellation in (getattr(event, "cancellations", None) or []):
                             self.onOrderCancelled(cancellation)
@@ -1690,6 +1784,8 @@ class FinanceAgent(FinanceAgentBase):
                         ended = event
                     case "EPB":
                         self.onPriceBand(event)
+                    case "EDA":
+                        self.onInstructionDropped(event)
                     case _:
                         pass
             except Exception:
@@ -1757,6 +1853,22 @@ FinanceSimulationAgent = FinanceAgentBase
 
 
 from taos.im.utils.history import history, batch_history
+def parse_history_books(value):
+    """The agent's history_books parameter: None or "" for every book, a count ("8" or 8) for the first so many ids of
+    each state, or a comma-separated list of ids ("3,5,8") for those books."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    if "," in text:
+        return {int(x) for x in text.split(",") if x.strip()}
+    n = int(text)
+    return n if n > 0 else None
+
+
 def book_batches(book_ids: list, workers: int) -> list:
     """The books in contiguous batches for parallel reconstruction, one per worker (no more than the books), their
     sizes differing by at most one, so any book count goes across any worker count."""
@@ -1777,7 +1889,8 @@ class StateHistoryManager:
     saving and loading of history data for later retrieval.
     """
 
-    def __init__(self, history_retention_mins: int, log_dir: str, depth: int = 21, parallel_workers: int = 0, save: bool = False):
+    def __init__(self, history_retention_mins: int, log_dir: str, depth: int = 21, parallel_workers: int = 0, save: bool = False,
+                 books=None):
         """
         Initialize the StateHistoryManager.
 
@@ -1795,6 +1908,9 @@ class StateHistoryManager:
         self.gap: dict[str, dict[int, bool]] = {}  # Tracks gaps in validator/book histories
         self.depth: int = depth  # Number of book levels to store
         self.parallel_workers: int = parallel_workers  # Number of processes for parallel reconstruction
+        # the books whose history is kept: None for every book of a state, a count for the first so many ids in
+        # order, or a set of ids (to bound memory)
+        self.books = self.normalise_books(books)
         self.parallel: bool = parallel_workers > 0  # Whether parallel processing is enabled
 
         self.should_save: bool = save  # Whether to automatically save history after updates
@@ -1806,6 +1922,24 @@ class StateHistoryManager:
         self.publish_interval: int = None # Publishing interval
 
         self.load()  # Attempt to load existing history from disk
+
+    @staticmethod
+    def normalise_books(books):
+        """None, a positive count, or a set of int ids."""
+        if books is None:
+            return None
+        if isinstance(books, int):
+            return books if books > 0 else None
+        return {int(b) for b in books}
+
+    def kept(self, state_books):
+        """The books of a state this manager keeps history for, as {id: book} in id order."""
+        ids = sorted(int(b) for b in state_books)
+        if isinstance(self.books, int):
+            ids = ids[:self.books]
+        elif self.books is not None:
+            ids = [b for b in ids if b in self.books]
+        return {b: state_books[b] for b in ids}
 
     def update(self, state: MarketSimulationStateUpdate) -> None:
         """
@@ -1832,8 +1966,9 @@ class StateHistoryManager:
                 bt.logging.info("Waiting for history saving to complete...")
                 time.sleep(0.5)
 
+            books = self.kept(state.books)
             snapshots: dict[int, L2Snapshot | None] = {}
-            for book_id, book in state.books.items():
+            for book_id, book in books.items():
                 snapshots[book_id] = self._prepare_snapshot(state, book)
 
             # If all snapshots were successfully prepared
@@ -1844,19 +1979,19 @@ class StateHistoryManager:
                 # Parallel or sequential history reconstruction
                 if self.parallel:
                     # Divide books into batches for parallel processing, any book count across any worker count
-                    batches = book_batches(list(state.books.keys()), self.parallel_workers)
+                    batches = book_batches(list(books.keys()), self.parallel_workers)
                     histories = batch_history(
                         {book_id: snapshot.model_dump() for book_id, snapshot in snapshots.items()},
-                        {book_id: [event.model_dump() for event in book.events] for book_id, book in state.books.items()},
+                        {book_id: [event.model_dump() for event in book.events] for book_id, book in books.items()},
                         batches,
-                        {book_id: self._config_for(state, book_id).volumeDecimals for book_id in state.books}
+                        {book_id: self._config_for(state, book_id).volumeDecimals for book_id in books}
                     )
                 else:
                     # Process sequentially
                     histories = {
                         book_id: history(
                             snapshot.model_dump(),
-                            [event.model_dump() for event in state.books[book_id].events],
+                            [event.model_dump() for event in books[book_id].events],
                             self._config_for(state, book_id).volumeDecimals
                         )
                         for book_id, snapshot in snapshots.items()
@@ -1864,7 +1999,7 @@ class StateHistoryManager:
 
                 # Validate and process histories
                 processed_histories = {
-                    book_id: state.books[book_id].process_history(
+                    book_id: books[book_id].process_history(
                         {t: L2Snapshot.model_validate(snapshot).sort(self.depth) for t, snapshot in hist.items()},
                         {t: TradeInfo.model_validate(trade) for t, trade in trades.items()},
                         state.timestamp,
@@ -1875,8 +2010,8 @@ class StateHistoryManager:
                     for book_id, (hist, trades) in histories.items()
                 }
 
-                # Update all books in the state
-                for book_id, book in state.books.items():
+                # Update the kept books of the state
+                for book_id, book in books.items():
                     history_obj, matched, discrepancies = processed_histories[book_id]
                     self._update_book_history(state, book, history_obj, matched, discrepancies)
 

@@ -107,6 +107,7 @@ class VerifyScheduler:
 _DEBETA_DD2 = ["capture_buy_sums", "capture_sell_sums", "realized_buy_sums", "realized_sell_sums", "debeta_mtm", "debeta_invsum", "debeta_inv",
                "debeta_heldn", "debeta_heldinv", "debeta_helddrift", "debeta_notional",
                "debeta_mtm_alt", "debeta_invsum_alt", "debeta_inv_alt",
+               "debeta_mtm_co", "debeta_invsum_co", "debeta_inv_co", "debeta_adj_co",
                "debeta_maker_buy_notional", "debeta_maker_sell_notional", "debeta_at_best", "debeta_best_size",
                "debeta_conj", "capture_taker_buy_sums", "capture_taker_sell_sums"]
 _DEBETA_PLAIN = [
@@ -119,10 +120,13 @@ _DEBETA_PLAIN = [
     "debeta_heldn_hist", "debeta_heldinv_hist", "debeta_helddrift_hist", "debeta_notional_hist",
     "debeta_invn_alt", "debeta_pfirst_alt", "debeta_plast_alt", "debeta_drift_alt", "debeta_mark_state_alt",
     "debeta_mtm_alt_hist", "debeta_invsum_alt_hist", "debeta_invn_alt_hist", "debeta_drift_alt_hist",
+    "debeta_invn_co", "debeta_pfirst_co", "debeta_plast_co", "debeta_drift_co", "debeta_mark_state_co",
+    "debeta_mtm_co_hist", "debeta_invsum_co_hist", "debeta_invn_co_hist", "debeta_drift_co_hist",
     "debeta_maker_buy_notional_hist", "debeta_maker_sell_notional_hist", "debeta_at_best_hist", "debeta_best_size_hist",
     "debeta_conj_hist", "debeta_conj_farm", "debeta_conj_farm_hist", "debeta_conj_ref", "debeta_conj_clock",
     "debeta_conj_samples", "_debeta_class_vectors", "_debeta_handover", "_debeta_young_books",
-    "debeta_pending_inv", "uid_coldkeys",
+    "debeta_pending_inv", "uid_coldkeys", "trader_coldkeys",
+    "_debeta_rule_history", "debeta_block_hist",
 ]
 
 _SCALAR_NAMES = ("debeta_seam_ts",)   # scalars among the structures: a missing one is None, not an empty map
@@ -394,9 +398,22 @@ def mtm_books_vector(s) -> dict:
             "mark_prev": {int(bk): (st or {}).get("prev") is not None for bk, st in mark.items()}}
 
 
+def fills_last_vector(s) -> dict:
+    """{uid: {book: [count, signed quantity]}} of the fills this side applied on the last state."""
+    return {int(u): {int(b): [int(e[0]), round(float(e[1]), 6)] for b, e in bk.items()}
+            for u, bk in (getattr(s, "_fills_applied_last", None) or {}).items()}
+
+
+def fills_last_diff(mine: dict, theirs: dict, uid) -> dict:
+    """{book: (mine, theirs)} where the two sides' last-state fills for `uid` differ; {} when they agree."""
+    a, b = (mine or {}).get(uid) or {}, (theirs or {}).get(uid) or {}
+    return {bk: (a.get(bk), b.get(bk)) for bk in sorted(set(a) | set(b)) if a.get(bk) != b.get(bk)}
+
+
 def parity_vectors(s) -> dict:
     """The uid-level vectors that ride with a parity frame, one function for both sides."""
-    return {"n_pnl": pnl_len_vector(s), "debeta_mtm": mtm_vector(s), "mtm_books": mtm_books_vector(s)}
+    return {"n_pnl": pnl_len_vector(s), "debeta_mtm": mtm_vector(s), "mtm_books": mtm_books_vector(s),
+            "fills_last": fills_last_vector(s)}
 
 
 def uid_level_diff(mine: dict, theirs: dict, limit: int = 8) -> dict:
@@ -666,7 +683,7 @@ def shadow_score(shadow: ShadowState, sim_ts: int, deregs: list,
         'debeta_scores': validator_data['debeta_scores'],
         'debeta_class_summary': getattr(shadow, '_debeta_class_summary', None) or {},
         'debeta_class_details': getattr(shadow, '_debeta_class_details', None) or {},
-        # a class carrying its standing through the run-boundary handover (0.6.8): w, carried and paid, for the board
+        # a class carrying its standing through the run-boundary handover (0.6.8): w, carried and paid, as gauges
         'debeta_carry': getattr(shadow, '_debeta_carry', None) or {},
         'debeta_alphas_by_book': getattr(shadow, 'debeta_alphas_by_book', None) or {},
     }
@@ -743,6 +760,82 @@ def child_save_validator_state(shadow, light: dict, path: str) -> int:
     return total
 
 
+# Holds the forked writer for this many seconds before it writes, so a test can see the service go on scoring while a
+# save is written. Unset in production.
+_SAVE_TEST_DELAY_S = float(os.environ.get("SHADOW_SAVE_TEST_DELAY_S") or 0)
+
+
+class ForkedWriter:
+    """Writes a save from a forked copy of this process, as a database's background save does: the copy sees the
+    replica as it was at the fork (copy-on-write), pickles and writes it, reports through a pipe and exits, while
+    this process goes on with its frame loop. Memory grows only by the pages this process touches during the write.
+    One write at a time; poll() at the loop's bottom collects it. start() declines where fork is not available, and
+    the caller then writes in its loop."""
+
+    def __init__(self):
+        self._pid = None
+        self._fd = None
+        self._t0 = None
+        self.tag = None
+
+    @property
+    def busy(self) -> bool:
+        return self._pid is not None
+
+    def start(self, tag, write) -> bool:
+        """Fork a copy that runs write() (returning the bytes written) and exits. False when a write is already
+        running or fork is not available."""
+        if self._pid is not None or not hasattr(os, "fork"):
+            return False
+        r, w = os.pipe()
+        try:
+            pid = os.fork()
+        except OSError:
+            os.close(r)
+            os.close(w)
+            return False
+        if pid == 0:
+            # the copy: no logging and no frames, only the write and one line to the pipe, then out without
+            # running this process's exit handlers
+            code = 0
+            try:
+                os.close(r)
+                if _SAVE_TEST_DELAY_S:
+                    time.sleep(_SAVE_TEST_DELAY_S)
+                msg = f"ok {int(write())}"
+            except BaseException as e:
+                msg = f"err {type(e).__name__}: {e}"
+                code = 1
+            try:
+                os.write(w, msg.encode(errors="replace")[:60000])
+            finally:
+                os._exit(code)
+        os.close(w)
+        self._pid, self._fd, self._t0, self.tag = pid, r, time.monotonic(), tag
+        return True
+
+    def poll(self, block: bool = False):
+        """None while the copy runs; once it has exited, (tag, ok, bytes or the failure, seconds)."""
+        if self._pid is None:
+            return None
+        pid, status = os.waitpid(self._pid, 0 if block else os.WNOHANG)
+        if pid == 0:
+            return None
+        chunks = []
+        while True:
+            chunk = os.read(self._fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(self._fd)
+        tag, secs = self.tag, time.monotonic() - self._t0
+        self._pid = self._fd = self._t0 = self.tag = None
+        text = b"".join(chunks).decode(errors="replace")
+        if text.startswith("ok "):
+            return tag, True, int(text[3:]), secs
+        return tag, False, text[4:] if text.startswith("err ") else f"the writer exited ({status}) with no result", secs
+
+
 def _send_frame(sock, obj) -> None:
     data = pickle.dumps(obj, protocol=5)
     sock.sendall(struct.pack("Q", len(data)) + data)
@@ -800,6 +893,15 @@ def apply_state_bytes(shadow: ShadowState, raw: bytes) -> int:
     return state.timestamp
 
 
+def _ignore_interrupt() -> None:
+    """The scoring service ignores SIGINT. pm2 stops a validator with SIGINT to its whole process tree; a service that
+    took it died while a reward waited for its score under the reward lock, and the stop save behind that lock ran out
+    of time. The validator stops this service itself, after the stop save, and the socket's EOF ends it if the
+    validator dies."""
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
 def _shadow_child_main(sock, cores, parity_ns):
     """Child process: INIT -> apply teed rounds -> parity digests back.
 
@@ -811,6 +913,7 @@ def _shadow_child_main(sock, cores, parity_ns):
     trading scores back, and drains the side buffer. A missing score_at (main
     skipped/errored its reward) times out and applies continue.
     """
+    _ignore_interrupt()
     import queue as _queue
 
     try:
@@ -879,6 +982,23 @@ def _shadow_child_main(sock, cores, parity_ns):
         held = None
         pending_save = None         # (expect_ts, path, light, mono_deadline)
         kept_legs = None            # the legs of a replica that alone runs them, across a re-INIT (0.6.8 D3)
+        # the save is written by a forked copy, so the loop goes on applying and scoring while it writes
+        writer = ForkedWriter()
+
+        def _reap_writer(block=False):
+            done = writer.poll(block)
+            if done is None:
+                return
+            ts, ok, value, secs = done
+            try:
+                if ok:
+                    _send_frame(sock, ("save_done", (ts, value, secs)))
+                    print(f"[SHADOW] validator state saved ({value/1e6:.1f}MB, {secs:.2f}s, by a forked writer)",
+                          flush=True)
+                else:
+                    _send_frame(sock, ("save_err", (ts, value)))
+            except Exception:
+                pass
 
         def _maybe_save():
             # Fire the pending save once the replica has caught up to its
@@ -887,10 +1007,16 @@ def _shadow_child_main(sock, cores, parity_ns):
             if pending_save is None or shadow is None:
                 return
             expect_ts, path, light, deadline = pending_save
-            if last_applied_ts >= expect_ts:
+            if last_applied_ts >= expect_ts and writer.busy and time.monotonic() <= deadline:
+                # the previous save is still being written: this one waits for it, within its own deadline
+                return
+            if last_applied_ts >= expect_ts and not writer.busy:
                 pending_save = None
                 if last_applied_ts > expect_ts:
                     print(f"[SHADOW] save snapshot at ts={last_applied_ts} > requested {expect_ts}", flush=True)
+                if writer.start(expect_ts, lambda: child_save_validator_state(shadow, light, path)):
+                    return
+                # no fork here: written in the loop, as before
                 t0 = time.time()
                 try:
                     nbytes = child_save_validator_state(shadow, light, path)
@@ -903,8 +1029,10 @@ def _shadow_child_main(sock, cores, parity_ns):
                         pass
             elif time.monotonic() > deadline:
                 pending_save = None
+                why = ("the previous save was still being written" if writer.busy
+                       else f"snapshot point never reached (applied={last_applied_ts})")
                 try:
-                    _send_frame(sock, ("save_err", (expect_ts, f"snapshot point never reached (applied={last_applied_ts})")))
+                    _send_frame(sock, ("save_err", (expect_ts, why)))
                 except Exception:
                     pass
 
@@ -964,6 +1092,7 @@ def _shadow_child_main(sock, cores, parity_ns):
             try:
                 kind, payload = frames.get(timeout=5.0)
             except _queue.Empty:
+                _reap_writer()
                 _maybe_save()
                 if awaiting_score_at and time.monotonic() - awaiting_score_at[1] > 120.0:
                     print(f"[SHADOW] score_at for ts={awaiting_score_at[0]} never arrived — skipping score", flush=True)
@@ -978,6 +1107,8 @@ def _shadow_child_main(sock, cores, parity_ns):
             if held is not None and kind != "sim_start":
                 _resolve_held(False)
             if kind == "stop":
+                # a save being written finishes and is reported before the service stops
+                _reap_writer(block=True)
                 break
             if kind == "init_part":
                 name, blob = payload
@@ -1140,6 +1271,7 @@ def _shadow_child_main(sock, cores, parity_ns):
                             _apply_one(ts, raw)
                         else:
                             _side_push(ts, raw)
+            _reap_writer()
             _maybe_save()
     except (EOFError, OSError):
         pass
@@ -1213,6 +1345,8 @@ class ScoringShadow:
         # main asks are stashed here and returned instantly by request_scores.
         self._eager_inputs = {}
         self._score_results = {}
+        # Set by the validator's cleanup when it stops: an exited service is then not started again.
+        self.closing = False
         # Save offload (Stage B v2): the child writes the validator-state file
         # from its replica; main only ships the light main-only fields.
         self._save_futures = {}
@@ -1430,6 +1564,8 @@ class ScoringShadow:
         if ready is not None:
             return ready
         if not self.is_alive():
+            if getattr(self, "closing", False):
+                return None
             try:
                 self.start()
                 self.initialized = False  # fresh child needs a new INIT
@@ -1457,8 +1593,18 @@ class ScoringShadow:
                     pass
 
             self._executor.submit(_send)
+        # Waited in slices: a service that has exited never answers, and the wait holds the reward lock.
+        deadline = time.monotonic() + float(timeout)
         try:
-            return fut.result(timeout=timeout)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                try:
+                    return fut.result(timeout=min(0.25, left))
+                except concurrent.futures.TimeoutError:
+                    if not self.is_alive():
+                        return None
         except Exception:
             return None
         finally:
@@ -1523,7 +1669,7 @@ class ScoringShadow:
         SHADOW_REINIT_STORM_S seconds suspend the service instead.
 
         storm=False is main replacing its own state (a resume reloaded from a checkpoint snapshot): counted as a
-        re-INIT when there was a replica to drop, which is how the board tells it from a restart, but not a parity
+        re-INIT when there was a replica to drop, which tells it apart from a restart, but not a parity
         failure for the breaker. The frame is sent either way, so the child also drops the rounds it buffered for a
         pending INIT. The boundaries already shipped eagerly to the dropped replica are forgotten, since the new one
         never scores them."""
@@ -1647,14 +1793,19 @@ class ScoringShadow:
         with self._submit_lock:
             self.child_lag = sum(1 for t in self._teed_recent if t > ts)
 
-    def send_init(self, validator) -> None:
-        """Build + stream the INIT snapshot. MUST be called while the caller
-        holds _reward_lock (structures frozen); runs synchronously on the
-        shadow executor so it is FIFO-ordered with the tee frames."""
+    def send_init(self, validator):
+        """Build + stream the INIT snapshot on the shadow executor, FIFO-ordered with the tee frames. The caller holds
+        _reward_lock (structures frozen) only until the returned future's `pickled` resolves: every structure, the
+        kept accounts and the knobs are pickled first, then sent by the same executor task. The send waits on the
+        child draining its socket and is most of the INIT's time, so it runs after the lock is released, and every
+        later state's frames still reach the child after the whole INIT."""
+        import concurrent.futures
+        pickled = concurrent.futures.Future()
         if self.cutover_suspended or self.init_waits(validator._shadow_applied_ts):
-            import concurrent.futures
             done = concurrent.futures.Future()
             done.set_result(None)
+            pickled.set_result(None)
+            done.pickled = pickled
             return done
         self.initialized = True
         base_ts = validator._shadow_applied_ts
@@ -1662,46 +1813,60 @@ class ScoringShadow:
         def _do_init():
             t0 = time.time()
             # what the INIT costs per structure (plainify, pickle, send), kept on the handle and logged
-            # with the slowest, so the bed and testnet say which structures make the send long under the reward lock
+            # with the slowest, so a slow INIT names its slowest structures
             timings = {}
             try:
-                for name in _STRUCT_NAMES:
-                    t1 = time.time()
-                    # one pass: the structure is pickled as its plain copy would be, without making the copy
-                    blob = dump_plain(getattr(validator, name, init_default(name)))
-                    t3 = time.time()
+                try:
+                    blobs = []
+                    for name in _STRUCT_NAMES:
+                        t1 = time.time()
+                        # one pass: the structure is pickled as its plain copy would be, without making the copy
+                        blob = dump_plain(getattr(validator, name, init_default(name)))
+                        blobs.append((name, blob))
+                        timings[name] = {"plainify_s": 0.0, "pickle_s": time.time() - t1, "send_s": 0.0,
+                                         "bytes": len(blob)}
+                    kept = kept_frame(validator)
+                    from taos.im.validator.reward import build_scoring_config, build_simulation_config_dict
+                    knobs = {
+                        "_last_prune_timestamp": getattr(validator, "_last_prune_timestamp", None),
+                        "_last_accounted_ts": getattr(validator, "_last_accounted_ts", None),
+                        "step": validator.step,
+                        "effective_max_uids": validator.effective_max_uids,
+                        "config": _config_duck(validator.config),
+                        "simulation": _simulation_duck(validator.simulation),
+                        # Shadow-reward: the exact dicts main's get_rewards consumes
+                        # (single source of truth: reward.build_scoring_config).
+                        "scoring_config": build_scoring_config(validator),
+                        "simulation_config": build_simulation_config_dict(validator),
+                        "scoring_interval": validator.config.scoring.interval,
+                        "validator_uid": getattr(validator, 'uid', None),
+                        "legs_here": bool(getattr(validator, 'legs_elsewhere', False)),
+                    }
+                    # a copy taken now, so a knob main changes after the lock is released is not what the child gets
+                    knobs = pickle.loads(pickle.dumps(knobs, protocol=5))
+                finally:
+                    pickled.set_result(None)
+                t_pickled = time.time()
+                while blobs:
+                    name, blob = blobs.pop(0)
+                    t2 = time.time()
                     _send_frame(self._sock, ("init_part", (name, blob)))
-                    timings[name] = {"plainify_s": 0.0, "pickle_s": t3 - t1, "send_s": time.time() - t3, "bytes": len(blob)}
+                    timings[name]["send_s"] = time.time() - t2
                     del blob
-                kept = kept_frame(validator)
                 if kept is not None:
                     _send_frame(self._sock, ("init_kept", kept))
-                from taos.im.validator.reward import build_scoring_config, build_simulation_config_dict
-                knobs = {
-                    "_last_prune_timestamp": getattr(validator, "_last_prune_timestamp", None),
-                    "_last_accounted_ts": getattr(validator, "_last_accounted_ts", None),
-                    "step": validator.step,
-                    "effective_max_uids": validator.effective_max_uids,
-                    "config": _config_duck(validator.config),
-                    "simulation": _simulation_duck(validator.simulation),
-                    # Shadow-reward: the exact dicts main's get_rewards consumes
-                    # (single source of truth — see reward.build_scoring_config).
-                    "scoring_config": build_scoring_config(validator),
-                    "simulation_config": build_simulation_config_dict(validator),
-                    "scoring_interval": validator.config.scoring.interval,
-                    "validator_uid": getattr(validator, 'uid', None),
-                    "legs_here": bool(getattr(validator, 'legs_elsewhere', False)),
-                }
                 _send_frame(self._sock, ("init_done", (base_ts, knobs)))
                 self.last_init_timings = timings
                 import bittensor as bt
-                bt.logging.info(f"[SHADOW] init snapshot sent (base_ts={base_ts}, {time.time()-t0:.2f}s): "
-                                + init_timings_line(timings))
+                bt.logging.info(f"[SHADOW] init snapshot sent (base_ts={base_ts}, {time.time()-t0:.2f}s, "
+                                f"{t_pickled - t0:.2f}s of it under the reward lock): " + init_timings_line(timings))
             except Exception as e:
                 import bittensor as bt
                 bt.logging.warning(f"[SHADOW] init failed: {e}")
 
-        return self._executor.submit(_do_init)
+        fut = self._executor.submit(_do_init)
+        fut.pickled = pickled
+        return fut
 
     def _compare_parity(self, ts: int, mine, theirs, applied=None, apply_s=None) -> None:
         import bittensor as bt
@@ -1768,6 +1933,12 @@ class ScoringShadow:
                                       "mark_prev": ((_mb.get("mark_prev") or {}).get(bk), (_tb.get("mark_prev") or {}).get(bk))}
                                  for bk in sorted(set(_bm) | set(_bt))}
                         bt.logging.error(f"[SHADOW-PARITY] ts={ts} debeta_mtm per-book for uid {_top} (mtm, inv) and (p_last main, shadow), (mark_prev main, shadow): {_rows}")
+                        _fd = fills_last_diff(_mv.get("fills_last"), _tv.get("fills_last"), _top)
+                        bt.logging.error(
+                            f"[SHADOW-PARITY] ts={ts} the last state's fills for uid {_top}: "
+                            + (f"{len(_fd)} book(s) differ (main (count, signed qty), shadow): {_fd}" if _fd
+                               else "equal on every book, so the divergence predates this state")
+                        )
             else:
                 bt.logging.error(f"[SHADOW-PARITY] ts={ts} MISMATCH main={mine} shadow={theirs}")
             if self._consecutive_mismatches >= 2:

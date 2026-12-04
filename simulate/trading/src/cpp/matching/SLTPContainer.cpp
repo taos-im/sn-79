@@ -105,30 +105,41 @@ void SLTPContainer::onOrderTrade(const OnOrderTradeContext& ctx)
     if (auto fifoIt = perBook.openSlots.find(ctx.agentId);
         fifoIt != perBook.openSlots.end()) {
         auto& coveringFifo = fifoIt->second[std::to_underlying(ctx.side)];
-        while (!coveringFifo.empty() && remaining > 0_dec) {
-            auto& slot = coveringFifo.front();
-            if (slot.volume <= remaining) {
-                remaining -= slot.volume;
-                if (slot.slIter != perBook.triggers.end()) {
-                    perBook.triggers.erase(slot.slIter);
+        // Takes `remaining` off one slot: the whole slot and its triggers when it covers no more, else its volume.
+        const auto drain = [&](std::list<Slot>::iterator slotIt) {
+            if (slotIt->volume <= remaining) {
+                remaining -= slotIt->volume;
+                if (slotIt->slIter != perBook.triggers.end()) {
+                    perBook.triggers.erase(slotIt->slIter);
                 }
-                if (slot.tpIter != perBook.triggers.end()) {
-                    perBook.triggers.erase(slot.tpIter);
+                if (slotIt->tpIter != perBook.triggers.end()) {
+                    perBook.triggers.erase(slotIt->tpIter);
                 }
-                coveringFifo.pop_front();
                 --perBook.activeSlotCount;
                 ++slotsDrained;
-            } else {
-                slot.volume -= remaining;
-                if (slot.slIter != perBook.triggers.end()) {
-                    slot.slIter->second.volume = slot.volume;
-                }
-                if (slot.tpIter != perBook.triggers.end()) {
-                    slot.tpIter->second.volume = slot.volume;
-                }
-                remaining = 0_dec;
-                partialCover = true;
+                return coveringFifo.erase(slotIt);
             }
+            slotIt->volume -= remaining;
+            if (slotIt->slIter != perBook.triggers.end()) {
+                slotIt->slIter->second.volume = slotIt->volume;
+            }
+            if (slotIt->tpIter != perBook.triggers.end()) {
+                slotIt->tpIter->second.volume = slotIt->volume;
+            }
+            remaining = 0_dec;
+            partialCover = true;
+            return std::next(slotIt);
+        };
+        // A STOP-LOSS OR TAKE-PROFIT CLOSE DRAINS THE SLOT THAT FIRED. Oldest first, the close of a
+        // newer stop drained an older slot still live, leaving that position without its triggers while the fired
+        // slot, with none left, stayed to be drained by the owner's next trade.
+        if (ctx.closes) {
+            for (auto slotIt = coveringFifo.begin(); slotIt != coveringFifo.end() && remaining > 0_dec; ) {
+                slotIt = slotIt->fired && slotIt->originatingOrderId == *ctx.closes ? drain(slotIt) : std::next(slotIt);
+            }
+        }
+        while (!coveringFifo.empty() && remaining > 0_dec) {
+            drain(coveringFifo.begin());
         }
     }
     if (slotsDrained > 0 || partialCover) {
@@ -159,7 +170,8 @@ void SLTPContainer::onOrderTrade(const OnOrderTradeContext& ctx)
         openingFifo.push_back(Slot{
             .slIter = perBook.triggers.end(),
             .tpIter = perBook.triggers.end(),
-            .volume = remaining
+            .volume = remaining,
+            .originatingOrderId = ctx.originatingOrderId
         });
         ++perBook.activeSlotCount;
         auto& slot = openingFifo.back();
@@ -372,6 +384,7 @@ void SLTPContainer::onPriceUpdate(BookId bookId, decimal_t price)
                 }
                 slotIt->slIter = perBook.triggers.end();
                 slotIt->tpIter = perBook.triggers.end();
+                slotIt->fired = true;
             }
             util::SLTPDebugger::log(
                 "onPriceUpdate: {} fires for order#{} agent#{} book={} triggerPrice={} observedPrice={} ({})",

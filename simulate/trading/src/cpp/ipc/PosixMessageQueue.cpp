@@ -143,7 +143,8 @@ std::optional<size_t> sendAndAwaitReply(
     size_t request,
     const std::function<bool()>& abandon,
     const std::function<void(std::string_view)>& onRetry,
-    std::chrono::nanoseconds slice)
+    std::chrono::nanoseconds slice,
+    const std::function<bool(size_t)>& accept)
 {
     using clock = std::chrono::steady_clock;
     const auto fullWait = res.timeout()
@@ -166,6 +167,10 @@ std::optional<size_t> sendAndAwaitReply(
                 wait = std::min(slice, left);
             }
             if (res.receiveFor(std::span<char>{std::bit_cast<char*>(&reply), sizeof(reply)}, wait) != -1) {
+                if (accept && !accept(reply)) {
+                    if (onRetry) onRetry("stale");
+                    continue;
+                }
                 return reply;
             }
             // A failure other than the slice running out returns at once; pace it like a timeout.

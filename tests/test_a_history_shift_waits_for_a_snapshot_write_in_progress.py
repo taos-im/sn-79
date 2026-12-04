@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Rayleigh Research <to@rayleigh.re>
 # SPDX-License-Identifier: MIT
-"""A run change's history shift waits for a checkpoint snapshot that is being written.
+"""A run change's history shift against a checkpoint snapshot being written.
 
-The snapshot of the validator's state at an engine checkpoint is pickled under the reward lock, structure by
-structure, at the start of the next state's reward. A resume the validator holds no snapshot for re-opens the run on
-the thread handling the engine's events, and the shift there replaces the structures. Run while the pickle is half
-way through, it would leave a snapshot whose first structures are the checkpoint's and whose last are the shifted
-ones, and a later resume to that checkpoint would reload the mix. The shift takes the reward lock too, so it runs only
-once the snapshot is written.
+The snapshot of the validator's state at an engine checkpoint is taken under the reward lock at the start of the next
+state's reward. A resume the validator holds no snapshot for re-opens the run on the thread handling the engine's
+events, and the shift there replaces the structures. A forked copy holds the structures as they
+were at the fork and pickles them while main goes on, so the shift may run at once and the snapshot still holds the
+checkpoint's structures, not the shifted ones. Without fork the records are pickled on the loop under the lock, and
+the shift, which takes the reward lock too, runs only once the snapshot is written: run while the pickle was half way
+through, it would leave a snapshot whose first structures are the checkpoint's and whose last are the shifted ones.
 """
 import asyncio
 import os
@@ -18,6 +19,7 @@ import test_scoring_shadow as tss
 import test_shadow_snapshot_completeness as tsc
 import test_a_resume_to_a_checkpoint_reloads_the_scoring_snapshot as trs
 import taos.im.validator.checkpoint_snapshot as cs
+import taos.im.validator.scoring_shadow as ss
 import taos.im.validator.engines.simulation as sim
 import taos.im.validator.trade as trade
 from taos.im.validator.scoring_shadow import _STRUCT_NAMES, _rebuild_structs
@@ -45,7 +47,8 @@ def _engine(m):
     return e
 
 
-def test_the_shift_of_a_resume_without_a_snapshot_waits_for_the_snapshot_being_written(tmp_path, monkeypatch):
+def test_without_fork_the_shift_waits_for_the_snapshot_being_written_on_the_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr(ss.ForkedWriter, "start", lambda self, tag, write: False)
     m = trs._main(tmp_path)
     for st in tsc._debeta_rounds(1, 6):
         st.logDir = m.simulation.logDir
@@ -109,3 +112,53 @@ def test_the_shift_of_a_resume_without_a_snapshot_waits_for_the_snapshot_being_w
         assert tsc._plain(rebuilt[name]) == at_t[name], f"{name} in the snapshot is not the checkpoint's"
     loop.call_soon_threadsafe(loop.stop)
     assert os.path.exists(cs.snapshot_path(m, trs.RUN, T))
+
+
+def test_with_fork_the_shift_runs_at_once_and_the_snapshot_stays_the_checkpoints(tmp_path, monkeypatch):
+    m = trs._main(tmp_path)
+    for st in tsc._debeta_rounds(1, 6):
+        st.logDir = m.simulation.logDir
+        update_trade_volumes(m, st)
+    m.simulation_timestamp = T
+    trs._engine_checkpoint(m, T)
+    at_t = {name: tsc._plain(getattr(m, name, {})) for name in _STRUCT_NAMES}
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    m.main_loop = loop
+    m._reward_lock = asyncio.Lock()
+    m.config.scoring.debeta = SimpleNamespace(making_fee_weight=0.0)
+    monkeypatch.setattr(ss, "_SAVE_TEST_DELAY_S", 2.0)   # the copy sleeps before it writes; the structures are its own
+
+    shifted = threading.Event()
+    real_shift = trade.shift_simulation_histories
+
+    def _shift(*a, **k):
+        shifted.set()
+        return real_shift(*a, **k)
+    monkeypatch.setattr(trade, "shift_simulation_histories", _shift)
+
+    nxt = SimpleNamespace(timestamp=T + _S, logDir=m.simulation.logDir)
+    assert cs.mark_if_checkpointed(m, nxt, T, trs.RUN)
+    m.simulation_timestamp = T + _S
+
+    async def _reward():
+        async with m._reward_lock:
+            return await cs.take_due_snapshot(m, nxt)
+    fut = asyncio.run_coroutine_threadsafe(_reward(), loop).result(timeout=30)
+    assert fut is not None
+
+    e = _engine(m)
+    back = SimpleNamespace(timestamp=3 * _S, logDir=m.simulation.logDir)
+    tick = threading.Thread(target=e.on_tick, args=(back,))
+    tick.start()
+    assert shifted.wait(5.0), "the shift waited although the copy holds the snapshot's structures"
+    tick.join(60)
+    fut.result(timeout=60)
+    assert getattr(m, "_resumes_unrestored", 0) == 1
+
+    snap = cs.load_snapshot(cs.snapshot_path(m, trs.RUN, T))
+    rebuilt = _rebuild_structs(snap["parts"])
+    for name in _STRUCT_NAMES:
+        assert tsc._plain(rebuilt[name]) == at_t[name], f"{name} in the snapshot is not the checkpoint's"
+    loop.call_soon_threadsafe(loop.stop)

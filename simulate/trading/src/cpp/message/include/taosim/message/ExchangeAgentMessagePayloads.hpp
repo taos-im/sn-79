@@ -374,6 +374,92 @@ struct PlaceOrderLimitErrorResponsePayload : public MessagePayload
 
 //-------------------------------------------------------------------------
 
+// A miner's replace of its resting limit order: the order named is cancelled and the replacement
+// placed in one step, or nothing moves. On the wire it is one flat map, the replacement's limit fields under the limit
+// payload's names beside the orderId of the order replaced.
+struct ReplaceOrderPayload : public MessagePayload
+{
+    using Ptr = std::shared_ptr<ReplaceOrderPayload>;
+
+    OrderID orderId{};
+    PlaceOrderLimitPayload::Ptr replacement{std::make_shared<PlaceOrderLimitPayload>()};
+
+    ReplaceOrderPayload() noexcept = default;
+
+    ReplaceOrderPayload(OrderID orderId, PlaceOrderLimitPayload::Ptr replacement) noexcept
+        : orderId{orderId}, replacement{std::move(replacement)}
+    {}
+
+    virtual void jsonSerialize(
+        rapidjson::Document& json, const std::string& key = {}) const override;
+
+    [[nodiscard]] static Ptr fromJson(const rapidjson::Value& json);
+
+    // The replacement's fields are written by its own adaptor, into the caller's kind of stream, so a field added to
+    // the limit payload is carried here too.
+    template<typename Stream>
+    void msgpack_pack(msgpack::packer<Stream>& o) const
+    {
+        Stream buffer;
+        msgpack::pack(buffer, *replacement);
+        const auto handle = msgpack::unpack(buffer.data(), buffer.size());
+        const auto& fields = handle.get().via.map;
+        o.pack_map(fields.size + 1);
+        for (const auto& [key, value] : fields) {
+            o.pack(key);
+            o.pack(value);
+        }
+        o.pack("orderId");
+        o.pack(orderId);
+    }
+
+    void msgpack_unpack(const msgpack::object& o)
+    {
+        if (o.type != msgpack::type::MAP) {
+            throw msgpack::type_error{};
+        }
+        bool named{};
+        for (const auto& [key, value] : o.via.map) {
+            if (key.as<std::string_view>() == "orderId") {
+                orderId = value.as<OrderID>();
+                named = true;
+            }
+        }
+        if (!named) {
+            throw msgpack::type_error{};
+        }
+        replacement = std::make_shared<PlaceOrderLimitPayload>();
+        o.convert(*replacement);
+    }
+};
+
+//-------------------------------------------------------------------------
+
+// A refused replace: nothing moved and the order named still rests. Packed for the miner as ERDRO.
+struct ReplaceOrderErrorResponsePayload : public MessagePayload
+{
+    using Ptr = std::shared_ptr<ReplaceOrderErrorResponsePayload>;
+
+    ReplaceOrderPayload::Ptr requestPayload;
+    ErrorResponsePayload::Ptr errorPayload;
+
+    ReplaceOrderErrorResponsePayload() noexcept = default;
+
+    ReplaceOrderErrorResponsePayload(
+        ReplaceOrderPayload::Ptr requestPayload, ErrorResponsePayload::Ptr errorPayload) noexcept
+        : requestPayload{std::move(requestPayload)}, errorPayload{std::move(errorPayload)}
+    {}
+
+    virtual void jsonSerialize(
+        rapidjson::Document& json, const std::string& key = {}) const override;
+
+    [[nodiscard]] static Ptr fromJson(const rapidjson::Value& json);
+
+    MSGPACK_DEFINE_MAP(requestPayload, errorPayload);
+};
+
+//-------------------------------------------------------------------------
+
 struct RetrieveOrdersPayload : public MessagePayload
 {
     using Ptr = std::shared_ptr<RetrieveOrdersPayload>;
@@ -454,6 +540,9 @@ struct CancelOrdersResponsePayload : public MessagePayload
 
     std::vector<OrderID> orderIds;
     CancelOrdersPayload::Ptr requestPayload;
+    // Why a cancellation no instruction asked for happened (PRICE_BAND for the band's stop), packed into
+    // the notice's message; empty for a cancel the agent asked for. Not serialised: a notice is packed as it is made.
+    std::string reason{};
 
     CancelOrdersResponsePayload() noexcept = default;
 
@@ -480,6 +569,8 @@ struct CancelOrdersErrorResponsePayload : public MessagePayload
     std::vector<OrderID> orderIds;
     CancelOrdersPayload::Ptr requestPayload;
     ErrorResponsePayload::Ptr errorPayload;
+    // Each failed cancellation's reason, beside its order id; packed into the notice entry by entry.
+    std::vector<std::string> reasons;
 
     CancelOrdersErrorResponsePayload() noexcept = default;
 
@@ -495,7 +586,7 @@ struct CancelOrdersErrorResponsePayload : public MessagePayload
 
     [[nodiscard]] static Ptr fromJson(const rapidjson::Value& json);
 
-    MSGPACK_DEFINE_MAP(orderIds, requestPayload, errorPayload);
+    MSGPACK_DEFINE_MAP(orderIds, requestPayload, errorPayload, reasons);
 };
 
 //-------------------------------------------------------------------------

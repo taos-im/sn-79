@@ -4,7 +4,7 @@
 books under load can run past the stop save's budget. Before the send is moved off the lock or its structures packed
 differently, the INIT says what each structure costs: send_init times every structure's plainify, pickle and send and
 its bytes, keeps them on the handle (last_init_timings) and logs the total with the slowest structures
-(init_timings_line), so the next bed or testnet run names the structures that make it long."""
+(init_timings_line), so a run's log names the structures that make it long."""
 from taos.im.validator import scoring_shadow as ss
 
 

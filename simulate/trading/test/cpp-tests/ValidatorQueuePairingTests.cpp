@@ -15,10 +15,14 @@
 #include <unistd.h>
 
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 using taosim::ipc::PosixMessageQueue;
 using taosim::ipc::PosixMessageQueueDesc;
@@ -89,6 +93,50 @@ TEST(ValidatorQueuePairing, AStaleRequestIsDiscardedBeforeTheNextRequest)
 
     EXPECT_EQ(receiveSize(req), std::optional<size_t>{222});
     EXPECT_EQ(req.size(), std::optional<size_t>{0});
+}
+
+TEST(ValidatorQueuePairing, AnAnswerToAnEarlierStateIsDroppedAndTheWaitGoesOnWithoutAResend)
+{
+    PosixMessageQueue req{testDesc(testQueueName("req"))};
+    PosixMessageQueue res{testDesc(testQueueName("res"))};
+
+    // The validator takes the one request, then answers twice: first a late answer to an earlier state
+    // (111, which the caller does not accept), then the answer to this one (333).
+    std::thread validator{[&] {
+        std::optional<size_t> got;
+        for (int i = 0; i < 50 && !got; ++i) got = receiveSize(req);
+        if (!got) return;
+        sendSize(res, 111);
+        sendSize(res, 333);
+    }};
+
+    std::vector<std::string> retries;
+    const auto reply = taosim::ipc::sendAndAwaitReply(
+        req, res, 222, [] { return false; },
+        [&](std::string_view what) { retries.emplace_back(what); },
+        std::chrono::milliseconds{20},
+        [](size_t r) { return r != 111; });
+    validator.join();
+
+    EXPECT_EQ(reply, std::optional<size_t>{333});
+    EXPECT_EQ(retries, std::vector<std::string>{"stale"}) << "dropped once, and the state was not sent again";
+    EXPECT_EQ(req.size(), std::optional<size_t>{0});
+    EXPECT_EQ(res.size(), std::optional<size_t>{0});
+}
+
+TEST(ValidatorQueuePairing, WithNoAcceptTestEveryReplyIsTheAnswer)
+{
+    PosixMessageQueue req{testDesc(testQueueName("req"))};
+    PosixMessageQueue res{testDesc(testQueueName("res"))};
+
+    std::thread validator{[&] {
+        std::optional<size_t> got;
+        for (int i = 0; i < 50 && !got; ++i) got = receiveSize(req);
+        if (got) sendSize(res, 111);
+    }};
+    const auto reply = taosim::ipc::sendAndAwaitReply(req, res, 222, [] { return false; });
+    validator.join();
+    EXPECT_EQ(reply, std::optional<size_t>{111});
 }
 
 TEST(ValidatorQueuePairing, AFlushRightAfterOpeningDropsWhatAPreviousProcessLeft)

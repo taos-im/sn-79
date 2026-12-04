@@ -11,7 +11,7 @@ import bittensor as bt
 
 from taos.common.agents import launch
 from taos.im.utils import duration_from_timestamp
-from taos.im.agents import StateHistoryManager
+from taos.im.agents import StateHistoryManager, parse_history_books
 from taos.im.protocol.models import *
 from taos.im.protocol.instructions import *
 from taos.im.protocol import MarketSimulationStateUpdate, FinanceAgentResponse
@@ -39,10 +39,13 @@ class ImbalanceAgent(GenTRXAgent):
         self.expiry_period: int = int(self.config.expiry_period)
         self.imbalance_depth: int = int(self.config.imbalance_depth) if hasattr(self.config, 'imbalance_depth') else None
         self.parallel_history_workers: int = int(self.config.parallel_history_workers) if hasattr(self.config, 'parallel_history_workers') else 0
+        # the books this agent keeps history for and trades: a count (the first so many of each state) or ids; all by default
+        self.history_books = parse_history_books(getattr(self.config, 'history_books', None))
         self.history_manager: StateHistoryManager = StateHistoryManager(
             history_retention_mins=self.config.history_retention_mins, 
             log_dir=self.log_dir,
-            parallel_workers=self.parallel_history_workers
+            parallel_workers=self.parallel_history_workers,
+            books=self.history_books
         )
 
     def respond(self, state: MarketSimulationStateUpdate) -> FinanceAgentResponse:
@@ -78,8 +81,8 @@ class ImbalanceAgent(GenTRXAgent):
             # or find other ways to optimize the process.
             bt.logging.info("Waiting for history update to complete...")
             time.sleep(0.5)
-        # Process each order book in the current market state
-        for book_id, book in state.books.items():
+        # Process each order book this agent keeps history for
+        for book_id, book in self.history_manager.kept(state.books).items():
             try:
                 # Check if sufficient history exists for this validator/book
                 if (

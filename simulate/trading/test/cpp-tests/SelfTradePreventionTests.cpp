@@ -849,6 +849,30 @@ TEST_F(SelfTradePreventionTest, GttExpiryIsScheduledAtTheDeadlineSoItsAnswerIsNo
         << "an expiry that arrives later than it occurs is answered that much later again";
 }
 
+// A GTT order filled whole on arrival never rests, so it queues no expiry: every such placement used to queue
+// one, a no-op message held in the queue and in every checkpoint until its deadline.
+TEST_F(SelfTradePreventionTest, AGttOrderFilledWholeOnArrivalQueuesNoExpiry)
+{
+    const Timestamp now = simulation->currentTimestamp();
+    auto& queue = simulation->messageQueue();
+    while (!queue.empty()) queue.pop();
+    ASSERT_EQ(book->bestAsk(), 303_dec);
+
+    // The book's best ask is 2@303: a GTT buy of 2 at 303 fills it whole on arrival and never rests.
+    exchange->receiveMessage(::Message::create(
+        now, now, "agent1", exchange->name(), "PLACE_ORDER_LIMIT",
+        MessagePayload::create<PlaceOrderLimitPayload>(
+            OrderDirection::BUY, 2_dec, 303_dec, DEC(0.), bookId, Currency::BASE, std::nullopt, false,
+            taosim::TimeInForce::GTT, std::optional<Timestamp>{60'000'000'000}, STPFlag::CO)));
+
+    EXPECT_EQ(book->bestAsk(), 307_dec) << "the GTT buy did not fill the ask at 303 whole";
+    EXPECT_EQ(book->bestBid(), 297_dec) << "the GTT buy rested";
+    while (!queue.empty()) {
+        EXPECT_NE(queue.top()->type, "EXPIRE_ORDERS") << "an order that never rested queued an expiry";
+        queue.pop();
+    }
+}
+
 // A local agent's GTT order: its expiry on an order already gone says nothing (it answered 'Order IDs
 // ... do not exist'), and on a resting one it cancels the order and answers as a cancel.
 TEST_F(SelfTradePreventionTest, AGttExpiryOfALocalOrderAlreadyGoneSaysNothing)

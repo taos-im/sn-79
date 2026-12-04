@@ -501,7 +501,7 @@ All GenTRX records carry the `[GTX]` prefix (baked in by `gtx_log`, never relies
 
 The gradient server hosts the model and runs gradient scoring (forward passes on val data); the validator is a thin HTTP client. They can run on the same host (loopback) or different hosts.
 
-- **Gradient server host** - GPU + 32GB RAM + 100GB disk. NVIDIA, 16GB+ VRAM recommended; CPU works but scoring is significantly slower.
+- **Gradient server host** - GPU + 32GB RAM + 100GB disk (the gradient server cycles 21 to 25 GB a round at the 384-book layout, so 48GB+ when it shares the host with the simulator and the validator). NVIDIA, 16GB+ VRAM recommended; CPU works but scoring is significantly slower.
 - **Validator host** (when separate) - no extra requirements.
 
 ---
