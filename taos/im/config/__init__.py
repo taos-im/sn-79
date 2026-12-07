@@ -1194,6 +1194,15 @@ def add_im_validator_args(cls, parser):
     )
 
     parser.add_argument(
+        "--neuron.drop_notices",
+        type=int,
+        help="Tell each owner of an instruction dropped at admission with an EDA notice on the next state update. "
+             "0 (the default) records, counts and ingests the drops but sends no notice, since a miner whose state "
+             "model does not list the EDA kind rejects the whole state that carries one; 1 sends it.",
+        default=0,
+    )
+
+    parser.add_argument(
         "--neuron.ship_unknown_verdicts",
         type=int,
         help="Exchange mode: ship a correction marked unknown for a settlement the validator cannot decide.",

@@ -128,6 +128,31 @@ def _log_query_profile(tag, offsets, durations):
     )
 
 
+CALL_TIMES_EVERY = 10  # rounds between [CALL-TIMES] lines: a window ending the round is set from who would land late
+
+
+def call_times_due(service):
+    """True on every CALL_TIMES_EVERY-th round, counted on the service."""
+    service._call_times_round = getattr(service, "_call_times_round", 0) + 1
+    return service._call_times_round % CALL_TIMES_EVERY == 0
+
+
+def call_times_line(timestamp, call_times, responses):
+    """[CALL-TIMES] ts=<the state's timestamp> n=<miners> then uid:call:process per miner, in uid order: the call
+    from its request leaving to its answer read (or to the cancel at the global timeout), the process time the
+    response carries ('-' when it has none). None when the round recorded no call times."""
+    if not call_times:
+        return None
+
+    def _process(uid):
+        try:
+            return f"{float(responses[uid].dendrite.process_time):.3f}"
+        except (KeyError, AttributeError, TypeError, ValueError):
+            return "-"
+
+    cells = " ".join(f"{uid}:{call_times[uid]:.3f}:{_process(uid)}" for uid in sorted(call_times))
+    return f"[CALL-TIMES] ts={timestamp} n={len(call_times)} {cells}"
+
 
 def round_order(uid_list, rng=None):
     """The order a round's requests are dispatched in: a fresh permutation of (index, uid) each round, so the
@@ -808,6 +833,7 @@ class QueryService:
         neuron_timeout = self.config.neuron.timeout
         _prof_offsets = []
         _prof_durations = []
+        _call_times = self._call_times = {}
 
         async def fire_uid(uid, axon, synapse):
             """Send without awaiting a response body (fire-and-forget notification).
@@ -834,6 +860,7 @@ class QueryService:
                 return uid, synapse
             finally:
                 _prof_durations.append(time.time() - _t)
+                _call_times[uid] = time.time() - _t
 
         query_tasks = [
             asyncio.create_task(fire_uid(uid, self.metagraph.axons[index], axon_synapses[uid]))
@@ -940,6 +967,7 @@ class QueryService:
 
         session = await d.session
         offsets, durations = [], []
+        call_times = self._call_times = {}
         keep, retried = _reusing(self), [0]
         opened_before = getattr(self, '_connections', {}).get("new", 0)
 
@@ -977,11 +1005,14 @@ class QueryService:
             return uid, synapse
 
         async def fire(args):
+            started = time.monotonic()
             try:
                 return await asyncio.wait_for(post(*args), timeout=per_task_timeout)
             except asyncio.TimeoutError:
                 args[-1].dendrite.status_code = 408
                 return args[0], args[-1]
+            finally:
+                call_times[args[0]] = time.monotonic() - started
 
         tasks = [asyncio.create_task(fire(p)) for p in prepared]
         # The fan-out's own two lines, at the same moments: the round instruments time the wait between them.
@@ -1128,6 +1159,7 @@ class QueryService:
             # QUERY_FANOUT=0 to fall back to the legacy thread-per-call path.
             # Both build the same synapse_responses dict + completed_count; the
             # missing-UID stub and validation below are shared.
+            self._call_times = {}  # the fan-out paths fill it per uid; the threaded path leaves it empty
             if _prebuilt(self):
                 synapse_responses, completed_count = await self._query_prebuilt(
                     axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout
@@ -1154,6 +1186,10 @@ class QueryService:
                 bt.logging.info(f"Filled in {missing_count} missing responses as timeouts")
 
             bt.logging.info(f"Collected {completed_count} Responses")
+            if call_times_due(self):
+                line = call_times_line(request_data.get('timestamp'), self._call_times, synapse_responses)
+                if line:
+                    bt.logging.info(line)
 
             bt.logging.info(
                 f"Dendrite call completed ({time.time()-query_start:.4f}s | "

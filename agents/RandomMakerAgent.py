@@ -3,10 +3,18 @@
 """
 Random market-maker agent: places limit orders at random prices between the
 best bid and ask. Supports GenTRX distributed training via agent params.
+
+On the exchange a book with no resting orders shows no levels; its price is the subnet's
+pool, and the agent quotes around that at `spread`. Optional parameters, each off by default:
+  books              a count (the first so many book ids), ids ("3,5,8"), or unset for every book
+  max_open_per_side  the most resting orders the agent keeps on each side of a book (0: no cap)
+  min_quote_size, max_quote_size
+                     size an order in quote (TAO) instead of base, so one setting suits books
+                     whose prices differ a hundredfold
 """
 import bittensor as bt
 from taos.common.agents import launch
-from taos.im.agents import GenTRXAgent
+from taos.im.agents import GenTRXAgent, parse_history_books
 from taos.im.protocol.models import OrderDirection, STP, TimeInForce, LoanSettlementOption
 import random
 
@@ -27,12 +35,33 @@ class RandomMakerAgent(GenTRXAgent):
         self.spread        = getattr(self.config, 'spread', 0.01)
         self.delegate      = getattr(self.config, 'delegate', '')
         self.open_orders   = {}
+        self.books             = parse_history_books(getattr(self.config, 'books', None))
+        self.max_open_per_side = int(getattr(self.config, 'max_open_per_side', 0) or 0)
+        self.min_quote_size    = float(getattr(self.config, 'min_quote_size', 0.0) or 0.0)
+        self.max_quote_size    = float(getattr(self.config, 'max_quote_size', 0.0) or 0.0)
 
-    def quantity(self):
+    def quantity(self, price=None):
         """
-        Obtains a random quantity for order placement within the bounds defined by the agent strategy parameters.
+        Obtains a random quantity for order placement within the bounds defined by the agent strategy parameters:
+        in base, or, when a quote size is set and the price is known, the base that the drawn quote buys.
         """
-        return round(random.uniform(self.min_quantity, self.max_quantity), getattr(self.simulation_config, 'volumeDecimals', 8))
+        volume_decimals = getattr(self.simulation_config, 'volumeDecimals', 8)
+        if self.max_quote_size > 0 and price:
+            return round(random.uniform(self.min_quote_size, self.max_quote_size) / price, volume_decimals)
+        return round(random.uniform(self.min_quantity, self.max_quantity), volume_decimals)
+
+    def book_ids(self, books):
+        """The ids this agent quotes, read from the keys alone: a lazy state builds a book only when it is read."""
+        ids = sorted(books.keys(), key=int)
+        if isinstance(self.books, set):
+            return [b for b in ids if int(b) in self.books]
+        if isinstance(self.books, int):
+            return ids[:self.books]
+        return ids
+
+    def open_count(self, book_id, side):
+        """The agent's own resting orders on one side of a book."""
+        return sum(1 for order in (self.accounts[book_id].orders or []) if order.side == side)
 
     def leverage(self, response):
         """
@@ -59,13 +88,22 @@ class RandomMakerAgent(GenTRXAgent):
         expiry_period = self.expiry_period
         # Initialize a response class associated with the current miner
         response = self.make_response()
-        # Iterate over the book realizations in the state message
+        exchange = bool(getattr(response, 'exchange_mode', False))
+        pools = getattr(self, '_pools', None) or {}
+        # Iterate over the book realizations in the state message that this agent quotes
         books = state.books or {}
-        for book_id, book in books.items():
+        for book_id in self.book_ids(books):
+            if exchange and int(book_id) == 0:
+                continue   # the root network has no pool to make a market against
+            book = books[book_id]
             bids = book.bids if hasattr(book, 'bids') else []
             asks = book.asks if hasattr(book, 'asks') else []
+            pool_price = float((pools.get(int(book_id)) or {}).get('price', 0) or 0) if exchange else 0.0
             if bids and asks:
                 bid, ask = bids[0].price, asks[0].price
+            elif pool_price > 0:
+                # On the exchange a side without resting orders is priced by the pool, so quote around it
+                bid = ask = pool_price
             elif bids:
                 bid = ask = bids[0].price
             elif asks:
@@ -115,9 +153,12 @@ class RandomMakerAgent(GenTRXAgent):
                 settlement = LoanSettlementOption.NONE if self.accounts[book_id].base_loan == 0 else LoanSettlementOption.FIFO
                 # If placing unleveraged order, increase the quantity to better match the average total size of
                 # leveraged orders on the other side.  This avoids accumulating too much inventory in one currency.
-                quantity   = round(max(self.quantity() * (1 + self.leverage(response)), self.min_order_size(book_id)), volume_decimals)   # at least the book's own floor
+                quantity   = round(max(self.quantity(bidprice) * (1 + self.leverage(response)), self.min_order_size(book_id)), volume_decimals)   # at least the book's own floor
+                # If the side already holds as many resting orders as the cap allows, leave it until one fills or expires
+                if self.max_open_per_side and self.open_count(book_id, OrderDirection.BUY) >= self.max_open_per_side:
+                    pass
                 # If the agent can afford to place the buy order
-                if self.accounts[book_id].quote_balance.free >= quantity * bidprice:
+                elif self.accounts[book_id].quote_balance.free >= quantity * bidprice:
                     response.limit_order(
                         book_id=book_id,
                         direction=OrderDirection.BUY,
@@ -140,9 +181,12 @@ class RandomMakerAgent(GenTRXAgent):
                 settlement = LoanSettlementOption.NONE if self.accounts[book_id].quote_loan == 0 else LoanSettlementOption.FIFO
                 # If placing unleveraged order, increase the quantity to better match the average total size of
                 # leveraged orders on the other side.  This avoids accumulating too much inventory in one currency.
-                quantity   = round(max(self.quantity() * (1 + self.leverage(response)), self.min_order_size(book_id)), volume_decimals)   # at least the book's own floor
+                quantity   = round(max(self.quantity(askprice) * (1 + self.leverage(response)), self.min_order_size(book_id)), volume_decimals)   # at least the book's own floor
+                # If the side already holds as many resting orders as the cap allows, leave it until one fills or expires
+                if self.max_open_per_side and self.open_count(book_id, OrderDirection.SELL) >= self.max_open_per_side:
+                    pass
                 # If the agent can afford to place the sell order
-                if self.accounts[book_id].base_balance.free >= quantity:
+                elif self.accounts[book_id].base_balance.free >= quantity:
                     response.limit_order(
                         book_id=book_id,
                         direction=OrderDirection.SELL,

@@ -1430,6 +1430,11 @@ void MultiBookExchangeAgent::handleDistributedReplaceOrder(const Message::Ptr& m
     if (!old || ctxIt == book->orderToClientInfo().end() || ctxIt->second.agentId != payload->agentId) {
         return refuseFor(OrderErrorCode::ORDER_NOT_FOUND);
     }
+    // A FILLED ORDER IS STILL FOUND until the step's end clears it, at volume 0; its replace would cancel nothing and
+    // still place the replacement.
+    if ((*old)->volume() == 0_dec) {
+        return refuseFor(OrderErrorCode::ALREADY_FILLED);
+    }
     if ((*old)->direction() != replacement->direction) {
         return refuseFor(OrderErrorCode::REPLACE_MISMATCH);
     }
@@ -1476,12 +1481,17 @@ void MultiBookExchangeAgent::handleDistributedReplaceOrder(const Message::Ptr& m
     const auto asPlacement = Message::create(
         msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_PLACE_ORDER_LIMIT",
         MessagePayload::create<DistributedAgentResponsePayload>(payload->agentId, replacement));
+    const taosim::event::Cancellation cancellation{replace->orderId, (*old)->volume()};
+    // THE CANCEL'S OUTCOME DECIDES, before anything is answered, committed or recorded: a cancel that does not take
+    // leaves the old order as it was, and the replace is refused for the cancel's reason.
+    if (const auto outcome = book->tryCancelOrder(replace->orderId);
+        outcome != taosim::book::Book::CancelOutcome::CANCELLED) {
+        return refuse(magic_enum::enum_name(outcome));
+    }
     if (m_replayLog) {
         m_replayEventLoggers.at(bookId)->log(asCancel);
         m_replayEventLoggers.at(bookId)->log(asPlacement);
     }
-    const taosim::event::Cancellation cancellation{replace->orderId, (*old)->volume()};
-    book->cancelOrder(replace->orderId);
     m_signals[bookId]->cancelLog(CancellationWithLogContext(
         cancellation,
         std::make_shared<CancellationLogContext>(payload->agentId, bookId, simulation()->currentTimestamp())));

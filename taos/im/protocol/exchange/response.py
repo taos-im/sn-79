@@ -236,7 +236,8 @@ class ExchangeAgentResponse(AgentResponse):
             - The replacement keeps the old order's delegate and loan settlement; no stop-loss, take-profit or
               dynamic band can be given on a replace.
             - A refused replace (ERDRO: ORDER_NOT_FOUND, REPLACE_MISMATCH for another book or side, or the
-              placement's own reason) moved nothing: the old order still rests.
+              placement's own reason) moved nothing: the old order still rests. ALREADY_FILLED: the order filled
+              before the replace reached it, and nothing was placed.
             - To shrink an order and keep its place in the queue, cancel part of it instead.
         """
         if timeInForce == TimeInForce.GTT and not expiryPeriod:

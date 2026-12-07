@@ -129,7 +129,12 @@ if __name__ != "__mp_main__":
             bt.logging.info(f"Wallet: {self.wallet}")
             bt.logging.info(f"Subtensor: {self.subtensor}")
             bt.logging.info(f"Metagraph: {self.metagraph}")
-           
+
+            # BaseNeuron.__init__ is not run here, so the chain-offline state its chain methods read is set here: without
+            # it the first update_block raised AttributeError and the benchmark restarted without end.
+            self.chain_offline = False
+            self.chain_offline_since = None
+
             # Retrieve the current block number
             self.update_block()
             # Retrieve the current subnet hyperparameters

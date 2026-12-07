@@ -156,4 +156,67 @@ TEST_F(SLTPCloseDrainsItsFiredSlotTest, ACheckpointCarriesTheOpeningOrderAndTheF
     EXPECT_TRUE(slots.back().fired);
 }
 
+namespace
+{
+
+// Re-packs a checkpoint as 0.6.8 wrote it: each slot (a map with slAtEnd) without the orderId and fired keys.
+template<typename Stream>
+void packLegacy(msgpack::packer<Stream>& p, const msgpack::object& obj)
+{
+    const auto named = [](const msgpack::object& key, std::string_view name) {
+        return key.type == msgpack::type::STR && key.as<std::string_view>() == name;
+    };
+    if (obj.type == msgpack::type::ARRAY) {
+        p.pack_array(obj.via.array.size);
+        for (const auto& item : obj.via.array) packLegacy(p, item);
+        return;
+    }
+    if (obj.type != msgpack::type::MAP) {
+        p.pack(obj);
+        return;
+    }
+    bool slot = false;
+    for (const auto& kv : obj.via.map) slot = slot || named(kv.key, "slAtEnd");
+    const auto dropped = [&](const msgpack::object_kv& kv) {
+        return slot && (named(kv.key, "orderId") || named(kv.key, "fired"));
+    };
+    uint32_t kept = 0;
+    for (const auto& kv : obj.via.map) kept += dropped(kv) ? 0 : 1;
+    p.pack_map(kept);
+    for (const auto& kv : obj.via.map) {
+        if (dropped(kv)) continue;
+        packLegacy(p, kv.key);
+        packLegacy(p, kv.val);
+    }
+}
+
+}  // namespace
+
+// A 0.6.8 CHECKPOINT has no orderId on a slot, and every one restored with order 0, each book's first order: a position
+// opened before the upgrade kept the oldest-first drain for its life, and a close for order 0 could drain a legacy slot
+// that had fired. A slot with a live trigger takes the order that trigger names; a
+// fired slot, whose triggers are gone and were packed as 0, takes no order's id.
+TEST_F(SLTPCloseDrainsItsFiredSlotTest, ALegacyCheckpointsSlotsTakeTheirOrderFromTheirTriggersOrNone)
+{
+    container.onPriceUpdate(kBook, 94_dec);
+
+    taosim::serialization::BinaryStream current;
+    msgpack::packer packer{current};
+    packer.pack(container.books()[kBook]);
+    const auto unpacked = msgpack::unpack(current.data(), current.size());
+    taosim::serialization::BinaryStream legacy;
+    msgpack::packer legacyPacker{legacy};
+    packLegacy(legacyPacker, unpacked.get());
+    const auto handle = msgpack::unpack(legacy.data(), legacy.size());
+    SLTPPerBook restored;
+    handle.get().convert(restored);
+
+    const auto& slots = restored.openSlots[kAgent][kSellClosing];
+    ASSERT_EQ(slots.size(), 2u);
+    EXPECT_EQ(slots.front().originatingOrderId, kOlder) << "the live slot did not take the order its stop names";
+    EXPECT_FALSE(slots.front().fired);
+    EXPECT_TRUE(slots.back().fired) << "a slot whose triggers are both gone is the one that fired";
+    EXPECT_NE(slots.back().originatingOrderId, OrderID{0}) << "the fired legacy slot took order 0, a real order's id";
+}
+
 //-------------------------------------------------------------------------

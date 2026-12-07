@@ -365,8 +365,9 @@ class ReplaceRejectionEvent(FinanceEvent):
         side (int | None): The side the replace named (0=BID, 1=ASK).
         quantity (float | None): The replacement's size.
         price (float | None): The replacement's price.
-        message (str): Why it was refused: ORDER_NOT_FOUND (the order is gone or not the sender's), REPLACE_MISMATCH
-            (another book or side), or the replacement's own placement refusal.
+        message (str): Why it was refused: ORDER_NOT_FOUND (the order is gone or not the sender's), ALREADY_FILLED
+            (it filled before the replace reached it), REPLACE_MISMATCH (another book or side), or the replacement's own
+            placement refusal.
     """
     y : Literal['ERDRO'] = Field(alias="type", default='ERDRO')
     b : int | None = Field(alias="bookId", default=None)

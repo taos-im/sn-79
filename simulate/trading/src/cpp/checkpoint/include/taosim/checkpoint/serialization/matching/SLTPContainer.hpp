@@ -8,6 +8,8 @@
 #include <taosim/decimal/serialization/decimal.hpp>
 #include <taosim/serialization/msgpack/common.hpp>
 
+#include <limits>
+#include <optional>
 #include <unordered_set>
 
 //-------------------------------------------------------------------------
@@ -213,7 +215,7 @@ struct convert<taosim::matching::SLTPPerBook>
                         taosim::decimal_t slPrice{}, tpPrice{};
                         OrderID slOrderId{}, tpOrderId{};
                         taosim::decimal_t volume{};
-                        OrderID slotOrderId{};
+                        std::optional<OrderID> slotOrderId;
                         std::optional<bool> fired;
 
                         for (const auto& [sk, sv] : sObj.via.map) {
@@ -231,7 +233,13 @@ struct convert<taosim::matching::SLTPPerBook>
 
                         taosim::matching::Slot slot;
                         slot.volume = volume;
-                        slot.originatingOrderId = slotOrderId;
+                        // A 0.6.8 CHECKPOINT HAS NO orderId. Restored as 0, each book's first order, every legacy slot
+                        // kept the oldest-first drain and a close for order 0 could drain one that fired. A live trigger names the order that opened its slot; a slot with none,
+                        // one that fired, whose ids were packed as 0, takes an id no order has.
+                        slot.originatingOrderId = slotOrderId.value_or(
+                            !slAtEnd ? slOrderId
+                            : !tpAtEnd ? tpOrderId
+                            : std::numeric_limits<OrderID>::max());
                         // A checkpoint without the fired flag: a slot whose triggers are both gone can only be one that fired,
                         // since one whose order was removed leaves the FIFO with them.
                         slot.fired = fired.value_or(slAtEnd && tpAtEnd);

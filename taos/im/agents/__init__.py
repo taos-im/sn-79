@@ -1314,7 +1314,8 @@ class FinanceAgentBase(SimulationAgent):
         """
         Handler for a refused replace (an ERDRO notice): the engine moved nothing, so the order the replace named
         still rests unchanged. The reason is `event.message`: ORDER_NOT_FOUND (the order is gone or not yours),
-        REPLACE_MISMATCH (another book or side) or the replacement's own placement refusal. A replace that succeeds
+        ALREADY_FILLED (it filled before the replace reached it, so nothing rests), REPLACE_MISMATCH (another book or
+        side) or the replacement's own placement refusal. A replace that succeeds
         is told through onOrderCancelled for the old order and onOrderAccepted for the replacement instead.
         To be implemented by subclasses; the default does nothing.
 
@@ -1858,6 +1859,8 @@ def parse_history_books(value):
     each state, or a comma-separated list of ids ("3,5,8") for those books."""
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)   # the miner's --agent.params passes every number as a float
     if isinstance(value, int):
         return value if value > 0 else None
     text = str(value).strip()

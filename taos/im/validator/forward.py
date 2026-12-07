@@ -226,6 +226,11 @@ def inject_admission_drop_notices(self: Validator, synapse) -> None:
     if not events:
         return
     self._admission_drops_round = []
+    # A miner whose state model does not list the EDA kind rejects the whole state that carries one, so the notice
+    # waits on the dial: the drops stay recorded, counted and ingested either way.
+    neuron = getattr(getattr(self, 'config', None), 'neuron', None)
+    if not int(getattr(neuron, 'drop_notices', 0) or 0):
+        return
     notices = getattr(synapse, 'notices', None)
     if notices is None:
         notices = synapse.notices = {}

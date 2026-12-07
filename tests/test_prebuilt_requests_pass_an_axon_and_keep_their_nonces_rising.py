@@ -262,6 +262,14 @@ def test_a_prebuilt_round_records_its_wait_for_the_report():
     assert 0 <= svc._last_wait_s < 2.0
 
 
+def test_a_prebuilt_round_keeps_each_miners_call_time_with_its_uid():
+    # the [CALL-TIMES] line reads these (test_the_query_logs_each_miners_call_time_every_tenth_round.py)
+    svc, _ = _service(_Keypair())
+    _round(svc)
+    assert set(svc._call_times) == set(range(len(MINER_HOTKEYS)))
+    assert all(0 <= t < 2.0 for t in svc._call_times.values())
+
+
 def test_a_kept_dendrites_nonces_keep_rising_after_the_clock_steps_back(monkeypatch):
     kp = _Keypair()
     svc, session = _service(kp)

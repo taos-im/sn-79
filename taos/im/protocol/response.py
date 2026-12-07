@@ -234,7 +234,8 @@ class FinanceAgentResponse(AgentResponse):
         nothing. On success you are told the cancel of the old order and the placement of the replacement, both under
         the replacement's `clientOrderId`; if the replace is refused you receive an ERDRO notice
         (`onReplaceRejected`) and the old order still rests, with the reason in its message: ORDER_NOT_FOUND (the
-        order is gone or not yours), REPLACE_MISMATCH (another book or side) or the placement's own refusal.
+        order is gone or not yours), ALREADY_FILLED (it filled before the replace reached it, so nothing rests),
+        REPLACE_MISMATCH (another book or side) or the placement's own refusal.
         The replacement keeps the old order's settlement option; leverage, stop-loss and take-profit are not
         available on a replace. To shrink an order and keep its place in the queue, use `cancel_order` with a
         quantity instead.

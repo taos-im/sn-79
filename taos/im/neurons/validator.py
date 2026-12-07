@@ -2478,6 +2478,16 @@ if __name__ != "__mp_main__":
                         'debeta_fill_charge': str(debeta_dial(_dcfg, 'fill_charge')),
                         'debeta_seam_split': int(debeta_dial(_dcfg, 'seam_split')),
                         'debeta_charge_ref': str(debeta_dial(_dcfg, 'charge_ref')),
+                        # the scoring rules that switch on with the four classes of 96 books, the block rule's window
+                        # and netting, and the two marks published beside the paid one, so the Scoring Config table
+                        # and the release watches read the dials that pay
+                        'debeta_making_quality_floor': float(debeta_dial(_dcfg, 'making_quality_floor')),
+                        'debeta_skill_min_t': float(debeta_dial(_dcfg, 'skill_min_t')),
+                        'debeta_skill_shrink': str(debeta_dial(_dcfg, 'skill_shrink')),
+                        'debeta_block_window_s': float(debeta_dial(_dcfg, 'block_window_s') or 0.0),
+                        'debeta_block_netting': str(debeta_dial(_dcfg, 'block_netting')),
+                        'debeta_mark_closeout': str(debeta_dial(_dcfg, 'mark_closeout')),
+                        'debeta_mark_floor_k': float(debeta_dial(_dcfg, 'mark_floor_k') or 0.0),
                         # the synchronous-block rule's bar and window, published as gauges
                         'debeta_block_min_uids': int(debeta_dial(_dcfg, 'block_min_uids') or 0),
                         'debeta_block_min_notional': float(debeta_dial(_dcfg, 'block_min_notional') or 0.0),

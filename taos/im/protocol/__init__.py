@@ -20,7 +20,8 @@ from taos.im.protocol.gentrx import GenTRXAssignment
 from taos.im.utils.compress import compress, decompress, read_reply
 
 FinanceNotice = Annotated[
-    Union[SimulationStartEvent | LimitOrderPlacementEvent | MarketOrderPlacementEvent | ReplaceRejectionEvent | OrderCancellationsEvent | ClosePositionsEvent | TradeEvent | ResetAgentsEvent | SimulationEndEvent],
+    Union[SimulationStartEvent | LimitOrderPlacementEvent | MarketOrderPlacementEvent | ReplaceRejectionEvent | OrderCancellationsEvent | ClosePositionsEvent | TradeEvent | ResetAgentsEvent | SimulationEndEvent
+          | InstructionDroppedEvent],
     Field(discriminator="y")
 ]
 

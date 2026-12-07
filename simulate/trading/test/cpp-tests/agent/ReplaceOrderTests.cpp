@@ -252,6 +252,22 @@ TEST_F(ReplaceOrderTest, AnOrderGoneOrAnotherAgentsIsNotFound)
     EXPECT_TRUE(level(OrderDirection::BUY, 101_dec).empty());
 }
 
+// A filled order stays behind as a ghost until the step's end clears it, so getOrder still finds it, at volume 0. A
+// replace of it in that window cancelled nothing, was answered as a cancel and committed its replacement: the miner
+// bought twice. It is refused as a cancel of a filled order is answered.
+TEST_F(ReplaceOrderTest, AReplaceOfAnOrderThatFilledThisStepIsAlreadyFilled)
+{
+    const auto old = rest(kTrader, OrderDirection::BUY, 1_dec, 100_dec);
+    send("DISTRIBUTED_PLACE_ORDER_LIMIT", kCounterparty, limit(OrderDirection::SELL, 1_dec, 100_dec));
+    simulation->messageQueue() = taosim::message::MessageQueue{};
+
+    send("DISTRIBUTED_REPLACE_ORDER", kTrader, replace(old, OrderDirection::BUY, 1_dec, 99_dec));
+
+    EXPECT_EQ(refusal(), "ALREADY_FILLED");
+    EXPECT_THAT(answerTypes(), testing::ElementsAre("ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER"));
+    EXPECT_TRUE(level(OrderDirection::BUY, 99_dec).empty()) << "the replacement rested for an order that had filled";
+}
+
 TEST_F(ReplaceOrderTest, AReplacementOnTheOtherSideIsAMismatch)
 {
     const auto old = rest(kTrader, OrderDirection::BUY, 1_dec, 100_dec);

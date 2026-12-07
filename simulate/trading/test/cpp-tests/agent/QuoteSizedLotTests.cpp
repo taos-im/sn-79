@@ -149,4 +149,30 @@ TEST_F(QuoteSizedLotTest, AQuoteSizedBuyThatTakesIsChargedForWhatItReceives)
         << "charged " << paid << " for " << received << " base at 3";
 }
 
+// The sweep meets the quote and leaves dust under one lot (100 - 0.3333 * 300 = 0.01). Turned into base at the
+// order's own limit, far under the bid, that dust was 1.0 base, and the whole order then sold at the bid: 1.3333
+// base for 399.99 on a sell for 100. Once the sweep has met the quote nothing rests.
+TEST_F(QuoteSizedLotTest, AQuoteSizedSellBelowTheBidSellsOnlyItsQuote)
+{
+    send(kCounterparty, limit(OrderDirection::BUY, 10_dec, 300_dec, Currency::BASE));
+    const auto baseBefore = balances(kTrader).base.getTotal();
+
+    send(kTrader, limit(OrderDirection::SELL, 100_dec, DEC(0.01), Currency::QUOTE));
+
+    const auto sold = baseBefore - balances(kTrader).base.getTotal();
+    EXPECT_EQ(sold, DEC(0.3333)) << "a sell for 100 at a limit under the bid of 300 sold " << sold << " base";
+    EXPECT_THAT(resting(OrderDirection::SELL), testing::IsEmpty());
+}
+
+TEST_F(QuoteSizedLotTest, AQuoteSizedSellAtTheBidSellsOnlyItsQuote)
+{
+    send(kCounterparty, limit(OrderDirection::BUY, 10_dec, 300_dec, Currency::BASE));
+    const auto baseBefore = balances(kTrader).base.getTotal();
+
+    send(kTrader, limit(OrderDirection::SELL, 100_dec, 300_dec, Currency::QUOTE));
+
+    EXPECT_EQ(baseBefore - balances(kTrader).base.getTotal(), DEC(0.3333));
+    EXPECT_THAT(resting(OrderDirection::SELL), testing::IsEmpty());
+}
+
 //-------------------------------------------------------------------------

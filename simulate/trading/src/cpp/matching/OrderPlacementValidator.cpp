@@ -715,8 +715,11 @@ OrderPlacementValidator::ExpectedResult
             }
             takerVolume = util::round(takerVolume, m_params.baseIncrementDecimals);
             if (takerVolume > 0_dec) instantTrade = true;
-            // A quote-sized rest goes on the lot, as every other rest does.
-            const decimal_t makerVolume = util::round(
+            // A quote-sized rest goes on the lot, as every other rest does. ONCE THE SWEEP HAS MET THE QUOTE NOTHING
+            // RESTS: what it leaves is the dust under one lot, and turned into base at the order's own limit, far
+            // under the bid, that dust was whole lots that then sold at the bid too (1.3333 base for 399.99 on a sell
+            // for 100).
+            const decimal_t makerVolume = done ? 0_dec : util::round(
                 (payloadTotalAmount - takerTotalPrice) / payload->price, m_params.volumeIncrementDecimals);
             m_exchange->simulation()->logDebug(
                 "{} | AGENT #{} BOOK {} : CALCULATED PRE-RESERVATION OF {} BASE @{} FOR PLACE OF BUY ORDER {}x{}@{}",

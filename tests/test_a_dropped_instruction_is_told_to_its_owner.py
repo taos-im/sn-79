@@ -63,7 +63,8 @@ def test_the_agent_dispatches_a_drop_to_on_instruction_dropped_and_its_default_d
 
 
 def test_the_rounds_drops_become_notices_on_the_next_state_update():
-    v = SimpleNamespace(miner_stats={}, step=4471, last_state=SimpleNamespace(timestamp=54_000_000_000_000))
+    v = SimpleNamespace(miner_stats={}, step=4471, last_state=SimpleNamespace(timestamp=54_000_000_000_000),
+                        config=SimpleNamespace(neuron=SimpleNamespace(drop_notices=1)))
     drops = [{"uid": 1, "book": 0, "type": "PLACE_ORDER_LIMIT", "reason": "delay_bound"},
              {"uid": 5, "book": None, "type": None, "reason": "agent_id", "count": 2}]
     forward.update_dropped_stats(v, {"validation_stats": {"drops": drops}})
@@ -80,7 +81,7 @@ def test_the_rounds_drops_become_notices_on_the_next_state_update():
 
 
 def test_a_state_without_notices_gets_them_and_a_round_without_drops_adds_nothing():
-    v = SimpleNamespace(miner_stats={}, step=1)
+    v = SimpleNamespace(miner_stats={}, step=1, config=SimpleNamespace(neuron=SimpleNamespace(drop_notices=1)))
     synapse = SimpleNamespace(notices=None, timestamp=5)
     forward.inject_admission_drop_notices(v, synapse)
     assert synapse.notices is None

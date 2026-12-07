@@ -77,7 +77,9 @@ enum class OrderErrorCode : uint32_t
     // A replace whose replacement is on the other side from the order it replaces.
     REPLACE_MISMATCH,
     // A stop-loss or take-profit on the wrong side of its order's entry, which would fire at once.
-    SLTP_WRONG_SIDE
+    SLTP_WRONG_SIDE,
+    // A replace naming an order that filled before it arrived, as a cancel of a filled order is answered. Last, so no earlier code's value moves.
+    ALREADY_FILLED
 };
 
 [[nodiscard]] constexpr std::string_view OrderErrorCode2StrView(OrderErrorCode ec) noexcept
