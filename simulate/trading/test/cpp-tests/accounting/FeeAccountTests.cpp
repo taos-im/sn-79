@@ -93,6 +93,9 @@ std::ostream& operator<<(std::ostream& os, const Holdings& h)
 class FeeAccountFixture : public Test
 {
 protected:
+    // A derived fixture's change to the exchange's configuration, before the simulation is built from it.
+    virtual void adjust(pugi::xml_node) {}
+
     void configure(const FeeSchedule& schedule)
     {
         nodes = taosim::util::parseSimulationFile(kTestDataPath / "MultiAgentFees.xml");
@@ -103,6 +106,7 @@ protected:
         tier.append_attribute("volumeRequired") = "0";
         tier.append_attribute("makerFee") = std::string{schedule.makerFee}.c_str();
         tier.append_attribute("takerFee") = std::string{schedule.takerFee}.c_str();
+        adjust(nodes.exchange);
 
         simulation = std::make_unique<Simulation>();
         simulation->setDebug(false);
@@ -399,3 +403,41 @@ TEST_F(FeeAccountRebateTest, ACheckpointKeepsTheFeeAccount)
 }
 
 //-------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------
+// A LEVERAGED FILL IS THE EXCEPTION. Its loan's principal is balance the exchange lends, owed back to it, so the agents
+// plus the fee account hold that much more after it than before.
+
+namespace
+{
+
+class FeeAccountLeverageTest : public FeeAccountFixture
+{
+protected:
+    void SetUp() override { configure(kBothCharged); }
+    void adjust(pugi::xml_node exchange) override { exchange.append_attribute("maxLeverage") = 1.0; }
+};
+
+}  // namespace
+
+TEST_F(FeeAccountLeverageTest, ALeveragedFillAddsItsLoansPrincipalToTheSum)
+{
+    limit(kA, OrderDirection::SELL, DEC(3.0), DEC(300.37));
+    const auto payload = MessagePayload::create<PlaceOrderLimitPayload>(
+        OrderDirection::BUY, DEC(1.0), DEC(301.0), DEC(1.0), kBookId);
+    const auto result = exchange->clearingManager().handleOrder(LimitOrderDesc{.agentId = kB, .payload = payload});
+    ASSERT_EQ(result.ec, OrderErrorCode::VALID);
+    std::ignore = exchange->books()[kBookId]->placeLimitOrder(
+        OrderClientContext{kB}, Timestamp{}, result.orderSize, OrderDirection::BUY, DEC(301.0), DEC(1.0));
+    ASSERT_EQ(trades().size(), 1u) << "the leveraged buy did not fill";
+
+    // The buyer pays for twice its order with half its own quote; the half the exchange lends is new quote.
+    decimal_t lent{};
+    for (const auto& [id, loan] : exchange->accounts().at(kB).at(kBookId).loans()) {
+        lent += loan.amount() * loan.leverage() / (decimal_t{1} + loan.leverage());
+    }
+    ASSERT_GT(lent, 0_dec) << "the buy took no loan";
+    const auto after = total();
+    EXPECT_EQ(after.base, initial.base);
+    EXPECT_EQ(after.quote - initial.quote, lent) << "the sum grew by other than what the exchange lent";
+}

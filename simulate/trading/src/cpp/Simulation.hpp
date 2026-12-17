@@ -123,6 +123,11 @@ public:
         return m_instructionSeq;
     }
     void beginInstruction() noexcept { m_instructionSeq = ++m_instructionCounter; }
+
+    // How many times the engine has started from a save. Set once the exchange's checkpoint is loaded; every order
+    // placed records it in its client context.
+    [[nodiscard]] uint64_t resumeCount() const noexcept { return m_resumeCount; }
+    void setResumeCount(uint64_t count) noexcept { m_resumeCount = count; }
     void endInstruction() noexcept { m_instructionSeq.reset(); }
     [[nodiscard]] MultiBookExchangeAgent* exchange() const noexcept { return m_exchange; }
     [[nodiscard]] taosim::agent::DistributedProxyAgent* proxy() const noexcept { return m_proxy; }
@@ -238,6 +243,7 @@ public:
 private:
     std::optional<uint64_t> m_instructionSeq;
     uint64_t m_instructionCounter{};
+    uint64_t m_resumeCount{};
 
     void configureAgents(pugi::xml_node node);
     void configureLogging(pugi::xml_node node);

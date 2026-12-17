@@ -236,3 +236,24 @@ def test_the_off_path_runs_nothing_new_in_main_or_the_query_process():
     branch = run.index("command.startswith(offmain_build.COMMAND)")
     assert run.index("offmain_build.Builder(") > branch, "the builder is created only on the first state message"
     assert "self._offmain = None" in inspect.getsource(q.QueryService.__init__)
+
+
+def test_a_state_behind_the_engines_nonce_header_is_built_as_without_it(tmp_path, on):
+    """The engine's nonce header (engine_handshake) sits ahead of the state's msgpack in /state; the query
+    process reads /state itself, so it reads past the header as main does."""
+    from taos.im.validator import engine_handshake
+
+    raw = _raw(5_000_000_000, {(u, b): 1.0 for u in UIDS for b in BOOKS})
+    framed = engine_handshake.header((9, 1)) + raw
+    names = (tmp_path.name + "_a", tmp_path.name + "_b")
+    plain, headed = ob.Builder(names[0]), ob.Builder(names[1])
+    try:
+        assert plain.on_state(1, len(raw), read=lambda size: raw)
+        assert headed.on_state(1, len(framed), read=lambda size: framed)
+        assert pickle.dumps(headed.pending) == pickle.dumps(plain.pending)
+    finally:
+        for name in names:
+            try:
+                posix_ipc.unlink_shared_memory(name)
+            except posix_ipc.ExistentialError:
+                pass

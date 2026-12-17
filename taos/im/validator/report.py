@@ -24,6 +24,7 @@ from collections import deque, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from taos.im.protocol.models import TradeInfo, MarketSimulationConfig
 from taos.im.validator.block_stats import DROP_REASONS, empty_block_stats
+from taos.im.validator.delays import QUERY_QUEUE_COUNTS
 from taos.im.protocol.events import TradeEvent
 
 from taos.common.utils.prometheus import prometheus
@@ -730,6 +731,7 @@ class ReportingService:
             setattr(self, key, data[key])
         self.round_gaps = list(data.get('round_gaps') or [])
         self.query_waits = list(data.get('query_waits') or [])
+        self.query_queue = data.get('query_queue')
         self.reward_gate_waits = list(data.get('reward_gate_waits') or [])
         self.accounting_times = list(data.get('accounting_times') or [])
         self.service_accounting_times = list(data.get('service_accounting_times') or [])
@@ -763,6 +765,7 @@ class ReportingService:
         self.gentrx_scores = data.get('gentrx_scores', {})
         self.gentrx_enabled = data.get('gentrx_enabled', False)
         self.gentrx_training = data.get('gentrx_training', {})
+        self.gentrx_client = data.get('gentrx_client', {})
         self.gentrx_scores_detailed = data.get('gentrx_scores_detailed', {})
         self.gentrx_config = data.get('gentrx_config', {})
         
@@ -1339,6 +1342,7 @@ def publish_validator_gauges(self: ReportingService):
                 sim_id=self.simulation.simulation_id, validator_gauge_name=f"settlement_{_key}",
             ).set(float(_value or 0))
     publish_queued_order_gauges(self)
+    publish_query_queue_gauges(self)
     publish_price_band_gauges(self)
     publish_exchange_phase_gauges(self)
     bt.logging.debug(f"Validator metrics published ({time.time()-start:.4f}s).")
@@ -1354,6 +1358,17 @@ def publish_queued_order_gauges(self: ReportingService) -> None:
             wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid,
             sim_id=self.simulation.simulation_id, validator_gauge_name=queued_orders.gauge_name(_key),
         ).set(float(_value or 0))
+
+def publish_query_queue_gauges(self: ReportingService) -> None:
+    """The late-answer queue's last round (neuron.query_window), as query_queue_on_time, query_queue_late_taken,
+    query_queue_missed_at_cap, query_queue_open and query_queue_excluded. Nothing with the window off."""
+    _queue = getattr(self, 'query_queue', None) or {}
+    for _name in QUERY_QUEUE_COUNTS:
+        if _name in _queue:
+            self.prometheus_validator_gauges.labels(
+                wallet=self.wallet.hotkey.ss58_address, netuid=self.config.netuid,
+                sim_id=self.simulation.simulation_id, validator_gauge_name=f"query_queue_{_name}",
+            ).set(float(_queue[_name] or 0))
 
 def publish_price_band_gauges(self: ReportingService) -> None:
     """What the price band cut and refused, as totals since the process started (price_band.py): the exchange's
@@ -1410,6 +1425,13 @@ def publish_gentrx_gauges(self: ReportingService) -> None:
     ema_alpha = self.validator_config.get('scoring', {}).get('gentrx_ema_alpha')
     if ema_alpha is not None:
         g.labels(wallet=wallet_addr, netuid=netuid, sim_id=simid, gentrx_gauge_name="ema_alpha").set(float(ema_alpha))
+
+    # The client's own side (health, transport counters, the age of the last scores), so a stopped or unreachable
+    # gradient server is readable from the validator's registry.
+    client = getattr(self, 'gentrx_client', {}) or {}
+    for key, v in client.items():
+        if v is not None:
+            g.labels(wallet=wallet_addr, netuid=netuid, sim_id=simid, gentrx_gauge_name=f"client_{key}").set(float(v))
 
     ms = self.prometheus_gentrx_miner_scores
     for uid_str, score in gentrx_scores.items():

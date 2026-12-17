@@ -84,6 +84,8 @@ bool sendFreshRequest(
 //
 // `accept`, when given, is asked about each reply: one it refuses (a late answer to an earlier request) is
 // dropped and the wait goes on to the same deadline without sending again, and `onRetry` is told "stale".
+// `resendAfter`, when given and shorter, replaces the response queue's full timeout as the wait before the request
+// goes out again (a peer that answers a repeated request from its record is asked again sooner).
 std::optional<size_t> sendAndAwaitReply(
     PosixMessageQueue& req,
     PosixMessageQueue& res,
@@ -91,7 +93,8 @@ std::optional<size_t> sendAndAwaitReply(
     const std::function<bool()>& abandon,
     const std::function<void(std::string_view)>& onRetry = {},
     std::chrono::nanoseconds slice = std::chrono::milliseconds{200},
-    const std::function<bool(size_t)>& accept = {});
+    const std::function<bool(size_t)>& accept = {},
+    std::optional<std::chrono::nanoseconds> resendAfter = {});
 
 //-------------------------------------------------------------------------
 

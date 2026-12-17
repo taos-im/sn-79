@@ -4,6 +4,7 @@
  */
 #include <taosim/checkpoint/CheckpointError.hpp>
 #include <taosim/message/ExchangeOriginated.hpp>
+#include <taosim/simulation/JsonResponses.hpp>
 #include <taosim/checkpoint/CheckpointFormat.hpp>
 #include <taosim/checkpoint/helpers.hpp>
 #include <taosim/checkpoint/serialization/helpers.hpp>
@@ -20,6 +21,7 @@
 #include <taosim/simulation/helpers.hpp>
 #include <taosim/simulation/serialization/ValidatorRequest.hpp>
 #include <taosim/simulation/util.hpp>
+#include <taosim/simulation/ValidatorAnswer.hpp>
 #include <taosim/util/SLTPDebug.hpp>
 #include <taosim/xml/helpers.hpp>
 
@@ -60,29 +62,6 @@ std::atomic_bool g_stopRequested{false};
 extern "C" void onStopSignal(int) noexcept
 {
     g_stopRequested.store(true, std::memory_order_release);
-}
-
-// The validator's answer in the responses SHM, mapped and unpacked. The mapping is kept with the unpacked object, whose
-// strings may point into it.
-struct ValidatorAnswer
-{
-    bipc::shared_memory_object shm;
-    bipc::mapped_region region;
-    msgpack::object_handle oh;
-};
-
-std::optional<ValidatorAnswer> readValidatorAnswer(std::string_view shmName, size_t bytes)
-{
-    ValidatorAnswer answer;
-    answer.shm = bipc::shared_memory_object{bipc::open_only, shmName.data(), bipc::read_write};
-    answer.region = bipc::mapped_region{answer.shm, bipc::read_write};
-    try {
-        answer.oh = msgpack::unpack(std::bit_cast<const char*>(answer.region.get_address()), bytes);
-    } catch (const std::exception& e) {
-        fmt::println("Error unpacking responses: {}", e.what());
-        return std::nullopt;
-    }
-    return answer;
 }
 
 }  // namespace
@@ -438,11 +417,9 @@ void SimulationManager::publishStateJson()
     const auto& reprSimu = m_simulations.front();
     const Timestamp now = reprSimu->currentTimestamp();
 
-    for (const auto& response : resJson["responses"].GetArray()) {
-        queueValidatorResponse(
-            Message::fromJsonResponse(response, now, reprSimu->proxy()->name()),
-            m_simulations,
-            m_blockInfo.dimension);
+    for (auto& message : taosim::simulation::messagesFromJsonResponses(
+             resJson["responses"], now, reprSimu->proxy()->name())) {
+        queueValidatorResponse(std::move(message), m_simulations, m_blockInfo.dimension);
     }
 }
 
@@ -468,7 +445,12 @@ void SimulationManager::publishStateMessagePack()
     taosim::serialization::HumanReadableStream stream{1uz << 27};
     const serialization::ValidatorRequest req{
         .simulations = m_simulations,
-        .logDir = m_logDir
+        .logDir = m_logDir,
+        .fullDepth = m_fullDepthPending,
+        .fullDepthBooks = m_fullDepthBooks,
+        .publishIndex = m_publishCount++,
+        .checksumEvery = m_bookChecksumEvery,
+        .checksumDepth = m_bookChecksumDepth
     };
     msgpack::pack(stream, req);
 
@@ -477,9 +459,16 @@ void SimulationManager::publishStateMessagePack()
         s_statePublishShmName.data(),
         bipc::read_write
     };
-    shmReq.truncate(stream.size());
+    // Behind the handshake header once the validator answers with it.
+    const auto nonce = m_handshake.next();
+    const bool headed = m_handshake.headers();
+    const size_t headerSize = headed ? taosim::simulation::kHandshakeHeaderSize : 0;
+    const size_t requestSize = headerSize + stream.size();
+    shmReq.truncate(requestSize);
     bipc::mapped_region reqRegion{shmReq, bipc::read_write};
-    std::memcpy(reqRegion.get_address(), stream.data(), stream.size());
+    auto* reqBytes = static_cast<char*>(reqRegion.get_address());
+    if (headed) taosim::simulation::writeHandshakeHeader(reqBytes, nonce);
+    std::memcpy(reqBytes + headerSize, stream.data(), stream.size());
 
     if (m_measureStepWallClockTime && m_measurements.t0parse) {
         const auto simuTimeDetails = reprSimu->time();
@@ -515,9 +504,16 @@ void SimulationManager::publishStateMessagePack()
     //
     // AN ANSWER NAMING ANOTHER STATE IS DROPPED: a late answer to a state sent again after a reply timeout, which taken
     // as this state's answer put the validator one state behind for good (MultiAssetSimulationOrchestrator.cpp).
-    std::optional<ValidatorAnswer> answer;
-    const auto resByteSize = ipc::sendAndAwaitReply(
-        *m_validatorReqMessageQueue, *m_validatorResMessageQueue, stream.size(),
+    //
+    // AND AN ANSWER NAMING ANOTHER NONCE: once states carry the handshake header only the answer to
+    // this state's nonce is its answer, and an unanswered state goes out again after 15 s rather than the queue's full
+    // timeout, the validator answering a state it already answered from the answer it wrote.
+    //
+    // A STATE WITH THE HEADER ANSWERED WITHOUT IT GOES OUT AGAIN WITHOUT IT (AnswerWait), as do the states after
+    // it: only a validator rolled back to a release that cannot read the header answers so.
+    taosim::simulation::AnswerWait answerWait{s_remoteResponsesShmName, m_handshake, now, nonce};
+    const auto resByteSize = answerWait.await(
+        *m_validatorReqMessageQueue, *m_validatorResMessageQueue, requestSize,
         [] { return stopRequested(); },
         [](std::string_view what) {
             if (what == "stale") return;
@@ -525,16 +521,8 @@ void SimulationManager::publishStateMessagePack()
                 what == "send" ? "Sending to" : "Receive from",
                 what == "send" ? s_validatorReqMessageQueueName : s_validatorResMessageQueueName);
         },
-        std::chrono::milliseconds{200},
-        [&](size_t bytes) {
-            answer = readValidatorAnswer(s_remoteResponsesShmName, bytes);
-            if (answer && !taosim::simulation::answersState(answer->oh.get(), now)) {
-                fmt::println("Dropped a validator answer to another state; waiting for the answer to {}", now);
-                answer.reset();
-                return false;
-            }
-            return true;
-        });
+        [&] { return taosim::simulation::writeWithoutHeader(shmReq, reqBytes, {stream.data(), stream.size()}); });
+    const auto& answer = answerWait.answer();
     if (!resByteSize) {
         fmt::println("Stop requested while waiting for the validator; this step goes unanswered");
         if (m_measureStepWallClockTime) {
@@ -547,6 +535,12 @@ void SimulationManager::publishStateMessagePack()
     // Answered, so the state arrived: what it listed in full need not be listed again (dirtyAccountsOnly).
     for (const auto& simulation : m_simulations) {
         simulation->exchange()->accountsDelivered();
+    }
+    m_fullDepthPending = false;
+    m_fullDepthBooks.clear();
+    // An answer dropped in the wait may have carried the validator's one ask for every account in full.
+    if (answerWait.droppedAskedFullAccounts()) {
+        for (const auto& simulation : m_simulations) simulation->exchange()->requestFullAccounts();
     }
 
     if (m_measureStepWallClockTime) {
@@ -658,6 +652,11 @@ void SimulationManager::publishStateMessagePack()
             }
             continue;
         }
+        if (key == "fullDepthBooks") {
+            // Listed whole in the next publish, asked by a validator whose kept copy differs.
+            serialization::readFullDepthBooks(v, m_fullDepthBooks);
+            continue;
+        }
         if (key != "responses" && obj.via.map.size > 1) continue;
         responsesVal = &v;
     }
@@ -672,12 +671,16 @@ void SimulationManager::publishStateMessagePack()
     if (val.via.array.size == 0) {
         return;
     }
+    const auto late = taosim::simulation::readLateStates(obj);
     std::vector<Message::Ptr> unpackedResponses;
     size_t responseIdx{};
     std::map<size_t, std::string> responseIdxToError;
     for (const auto& response : val.via.array) {
         try {
-            unpackedResponses.push_back(unpackResponse(response));
+            auto msg = unpackResponse(response);
+            // A late answer's instructions name the state it was computed on, for the records they write.
+            taosim::simulation::tagLateAnswer(response, msg, late);
+            unpackedResponses.push_back(std::move(msg));
         } catch (const std::exception& e) {
             responseIdxToError[responseIdx] = e.what();
         }
@@ -896,6 +899,7 @@ std::unique_ptr<SimulationManager> SimulationManager::fromConfig(
     mngr->m_validatorResMessageQueue->flush();
 
     mngr->m_useMessagePack = node.attribute("useMessagePack").as_bool();
+    Trade::packRemaining = node.attribute("tradeRemaining").as_bool();
 
     if (size_t ckptIntervalInSteps = node.attribute("ckptIntervalInSteps").as_ullong()) {
         mngr->m_checkpointManager =
@@ -912,6 +916,9 @@ std::unique_ptr<SimulationManager> SimulationManager::fromConfig(
     }
 
     mngr->m_measureStepWallClockTime = node.attribute("measureStepWallClockTime").as_bool();
+    mngr->m_fullDepthPending = node.attribute("fullDepthFirstState").as_bool();
+    mngr->m_bookChecksumEvery = node.attribute("bookChecksumEvery").as_uint(0);
+    mngr->m_bookChecksumDepth = node.attribute("bookChecksumDepth").as_uint(21);
 
     return mngr;
 }
@@ -1092,6 +1099,7 @@ std::unique_ptr<SimulationManager> SimulationManager::fromReplay(const replay::R
     mngr->m_replayMode = true;
 
     mngr->m_useMessagePack = node.attribute("useMessagePack").as_bool();
+    Trade::packRemaining = node.attribute("tradeRemaining").as_bool();
 
     return mngr;
 }

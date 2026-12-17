@@ -71,7 +71,10 @@ struct pack<taosim::simulation::multiasset::serialization::MultiAssetValidatorRe
         // dirtyAccountsOnly, so the validator knows to fill in the account entries left out.
         const bool dirtyAccountsOnly = std::ranges::any_of(
             v.simulations, [](const auto& simulation) { return simulation->exchange()->dirtyAccountsOnly(); });
-        o.pack_map(dirtyAccountsOnly ? 5 : 4);
+        o.pack_map(dirtyAccountsOnly ? 6 : 5);
+        // The engine reads the handshake header: a validator that does too answers with it.
+        o.pack("tsn"s);
+        o.pack(1);
         if (dirtyAccountsOnly) {
             o.pack("dirtyAccountsOnly"s);
             o.pack(true);

@@ -103,6 +103,18 @@ struct Trade : public JsonSerializable
     OrderID m_restingOrderID;
     taosim::decimal_t m_volume;
     taosim::decimal_t m_price;
+    // Each order's own volume left once this fill has settled (rounding, dust and reservation rules included). The book
+    // creates it before signalling the trade and fills it after the settle, so the copies fill notices hold see it.
+    // Published (Tr, Mr) in trade events and fill notices under the run attribute tradeRemaining; not checkpointed.
+    struct Remaining { std::optional<taosim::decimal_t> aggressing, resting; };
+    std::shared_ptr<Remaining> m_remaining;
+    static inline bool packRemaining{};
+
+    [[nodiscard]] const Remaining* publishedRemaining() const noexcept
+    {
+        return packRemaining && m_remaining && m_remaining->aggressing && m_remaining->resting
+            ? m_remaining.get() : nullptr;
+    }
 
     MSGPACK_DEFINE_MAP(
         MSGPACK_NVP("tradeId", m_id),

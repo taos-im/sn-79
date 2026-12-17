@@ -58,13 +58,16 @@ void L3EventLogger::log(taosim::L3LogEvent event)
         [&](auto&& item) {
             using T = std::remove_cvref_t<decltype(item)>;
             if constexpr (std::same_as<T, taosim::InstructionLogContext>) {
-                taosim::l3fmt::formatItem(buf, item, event.id);
+                taosim::l3fmt::formatItem(buf, item, event.id, event.lateState);
             } else if constexpr (std::same_as<T, AgentResetLogContext>) {
                 taosim::l3fmt::formatItem(
                     buf, item, m_simulation->bookIdCanon(item.bookId), event.id);
-            } else {
+            } else if constexpr (std::same_as<T, TradeWithLogContext>) {
                 taosim::l3fmt::formatItem(
                     buf, item, m_simulation->bookIdCanon(item.logContext->bookId), event.id);
+            } else {
+                taosim::l3fmt::formatItem(
+                    buf, item, m_simulation->bookIdCanon(item.logContext->bookId), event.id, event.lateState);
             }
         },
         event.item);

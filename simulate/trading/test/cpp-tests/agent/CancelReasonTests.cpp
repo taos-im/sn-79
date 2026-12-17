@@ -137,6 +137,24 @@ TEST_F(CancelReasonTest, AnOrderThatNeverExistedOrIsAnothersIsNotFound)
     EXPECT_TRUE(book->getOrder(theirs).has_value());
 }
 
+// ANOTHER AGENT'S ORDER IS NOT FOUND WHATEVER BECAME OF IT: once it had left the book, a cancel naming it was answered
+// with how it ended, telling the sender of another agent's fill or cancel.
+TEST_F(CancelReasonTest, AnotherAgentsDepartedOrderIsNotFound)
+{
+    const auto filled = rest(kCounterparty, OrderDirection::BUY, 1_dec, 100_dec);
+    rest(kTrader, OrderDirection::SELL, 1_dec, 100_dec);
+    const auto cancelled = rest(kCounterparty, OrderDirection::BUY, 1_dec, 90_dec);
+    cancel(kCounterparty, {taosim::event::Cancellation{cancelled}});
+    simulation->clearFilledOrders();
+    ASSERT_FALSE(book->getOrder(filled).has_value()) << "the order did not fill";
+    ASSERT_FALSE(book->getOrder(cancelled).has_value()) << "the order was not cancelled";
+
+    cancel(kTrader, {taosim::event::Cancellation{filled}, taosim::event::Cancellation{cancelled}});
+
+    EXPECT_THAT(refusals(), testing::ElementsAre(
+        testing::Pair(filled, "ORDER_NOT_FOUND"), testing::Pair(cancelled, "ORDER_NOT_FOUND")));
+}
+
 TEST_F(CancelReasonTest, AnOrderCancelledBeforeIsAlreadyCancelled)
 {
     const auto mine = rest(kTrader, OrderDirection::BUY, 1_dec, 100_dec);
@@ -171,6 +189,23 @@ TEST_F(CancelReasonTest, ACancelVolumeThatCutsToZeroIsRefusedAndTheOrderUntouche
     const auto order = book->getOrder(mine);
     ASSERT_TRUE(order.has_value());
     EXPECT_EQ((*order)->volume(), 1_dec);
+}
+
+// A MINER'S CANCEL IS CUT TO THE LOT, as a local agent's is. The book cuts at the finest of its decimals, so a cancel
+// of less than the lot was answered as cancelled, left the order off its lot and freed nothing.
+TEST_F(CancelReasonTest, AMinersCancelBelowTheLotIsCutToItAndRefused)
+{
+    const auto mine = rest(kTrader, OrderDirection::BUY, 1_dec, 100_dec);
+    const auto decimals = exchange->config().parameters().volumeIncrementDecimals;
+    const auto halfALot = taosim::util::double2decimal(0.5 * std::pow(10.0, -static_cast<double>(decimals)), 12);
+
+    cancel(kTrader, {taosim::event::Cancellation{mine, halfALot}});
+
+    EXPECT_EQ(answer("RESPONSE_DISTRIBUTED_CANCEL_ORDERS"), nullptr) << "half a lot was answered as cancelled";
+    EXPECT_THAT(refusals(), testing::ElementsAre(testing::Pair(mine, "ZERO_AFTER_CUT")));
+    const auto order = book->getOrder(mine);
+    ASSERT_TRUE(order.has_value());
+    EXPECT_EQ((*order)->volume(), 1_dec) << "the order was taken off its lot";
 }
 
 TEST_F(CancelReasonTest, TheMinersNoticeCarriesEachEntrysReason)

@@ -22,8 +22,10 @@ namespace taosim::matching
 //-------------------------------------------------------------------------
 // The exchange's own account of fees, book by book, held in the asset each fee was taken in. Every fee
 // a fill charges is credited here, and every rebate (a negative fee) and every refund of a base fee's
-// rounding is paid from here, so a fill leaves the agents' balances plus this account unchanged in
-// each asset.
+// rounding is paid from here, so an unleveraged fill leaves the agents' balances plus this account
+// unchanged in each asset. A leveraged fill does not: the part of it the exchange lends is new balance,
+// owed back to the exchange. And where each round's balances are taken from the chain, as the exchange
+// service takes them, it holds within a round only.
 
 struct FeeHoldings
 {

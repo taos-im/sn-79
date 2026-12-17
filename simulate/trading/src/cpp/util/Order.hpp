@@ -342,6 +342,19 @@ struct OrderClientContext
     // An order re-entered under an earlier id: the self-trade guard treats the other side as resting whatever its id.
     bool restore{};
 
+    // The placement's allow-partial, kept for as long as the order is known so a record states the condition it was
+    // placed under. A context saved before the field loads the payload's default.
+    bool allowPartial{true};
+
+    // The engine's count of starts from a save when the order was placed, stamped by the book, so a reference to the
+    // order from after a resume names the start the order belongs to. A context saved before the field loads 0.
+    uint64_t resume{};
+
+    // The order a restored remainder continues, and that order's start, when it rests under an id of its own. The
+    // start is empty when the remainder was rebuilt without the original's context.
+    std::optional<OrderID> restoredFrom;
+    std::optional<uint64_t> restoredFromResume;
+
     OrderClientContext() noexcept = default;
 
     OrderClientContext(
@@ -373,7 +386,8 @@ struct OrderClientContext
     // counterparty recorded on the fill change behaviour silently.
     MSGPACK_DEFINE_MAP(
         agentId, clientOrderId, delegate, currency,
-        closeReason, originatingOrderId, initiatorAgentId, instrSeq, restore);
+        closeReason, originatingOrderId, initiatorAgentId, instrSeq, restore, allowPartial, resume, restoredFrom,
+        restoredFromResume);
 };
 
 //-------------------------------------------------------------------------

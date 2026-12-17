@@ -72,10 +72,11 @@ if __name__ != "__mp_main__":
     from taos.im.utils.affinity import get_core_allocation
 
     from taos.im.config import add_im_validator_args, debeta_dial
-    from taos.im.protocol.simulator import PackedOrders, response_batch, with_capped
+    from taos.im.protocol.simulator import PackedOrders, response_batch, with_capped, with_external, with_late
     from taos.im.protocol import MarketSimulationStateUpdate, FinanceEventNotification
     from taos.im.protocol.events import SimulationStartEvent
     from taos.im.validator.trade import history_clock_health as _history_clock_health
+    from taos.im.validator.trade import note_service_clock as _note_service_clock
     from taos.im.validator.engines import NormalizedState, NormalizedTradeEvent, SimulationEngine, RepeatedState
     from taos.im.validator import fundamental_seed
     from taos.im.validator import queued_orders
@@ -603,6 +604,13 @@ if __name__ != "__mp_main__":
                 cmd.append('--neuron.reuse_connections')
             if getattr(self.config.neuron, 'query_prebuilt', False):
                 cmd.append('--neuron.query_prebuilt')
+            if getattr(self.config.neuron, 'query_binary', False):
+                cmd.append('--neuron.query_binary')
+            # The query process holds the calls kept open past the window, so the late-answer queue's two switches
+            # reach it from here; with the window off neither is passed.
+            if float(getattr(self.config.neuron, 'query_window', 0.0) or 0.0) > 0:
+                cmd += ['--neuron.query_window', str(self.config.neuron.query_window),
+                        '--neuron.query_hard_cap', str(self.config.neuron.query_hard_cap)]
             env = os.environ.copy()
             env['PYTHONUNBUFFERED'] = '1'
 
@@ -2363,6 +2371,8 @@ if __name__ != "__mp_main__":
                 'step_rates': list(self.step_rates[-100:]),
                 'round_gaps': list(self.round_gaps[-100:]),
                 'query_waits': list(self.query_waits[-100:]),
+                # the late-answer queue's last round (neuron.query_window); empty with the window off
+                'query_queue': dict(getattr(self, 'query_queue', None) or {}),
                 'reward_gate_waits': list(self.reward_gate_waits[-100:]),
                 'accounting_times': list(self.accounting_times[-100:]),
                 'service_accounting_times': list(self.service_accounting_times[-100:]),
@@ -2401,6 +2411,7 @@ if __name__ != "__mp_main__":
                 'gentrx_scores': {i: score.item() for i, score in enumerate(self.gentrx_scores)},
                 'gentrx_enabled': self._gentrx is not None,
                 'gentrx_training': self._gentrx.get_training_stats() if self._gentrx is not None else {},
+                'gentrx_client': self._gentrx.get_client_stats() if self._gentrx is not None else {},
                 'gentrx_scores_detailed': self._gentrx.get_scores() if self._gentrx is not None else {},
                 'gentrx_config': self._gentrx.get_config() if self._gentrx is not None else {},
                 'miner_stats': self.miner_stats,
@@ -2838,6 +2849,8 @@ if __name__ != "__mp_main__":
                                 self.service_legs = adopted['legs']
                                 self.service_accounting_times.extend(adopted['legs'].get('accounting') or ())
                                 del self.service_accounting_times[:-1000]
+                            if adopted is not None:
+                                _note_service_clock(self, adopted.get('clock'), bt.logging.warning)
                             if adopted is None and _shadow.initialized:
                                 bt.logging.warning("[SCORING-PROC] child scoring unavailable — in-process fallback")
                                 # Self-heal beyond parity: a child that is alive+initialized but
@@ -3901,11 +3914,12 @@ if __name__ != "__mp_main__":
                 # timed apart: at a seed boundary the attach waits for its drand round
                 start = time.time()
                 response = await fundamental_seed.attach(self, response, state.timestamp, closed_at=_rp_fwd1)
+                response = with_late(response, getattr(self, '_late_states', None))
                 bt.logging.debug(f"Step seed attach ({time.time()-start}s)")
                 # Inject UI-submitted external orders
                 _ext = getattr(self.engine, '_external_instructions', [])
                 if _ext:
-                    response['responses'].extend(_ext)
+                    response = with_external(response, _ext)
                     self.engine._external_instructions = []
                     bt.logging.info(f"Injected {len(_ext)} external order(s) into simulation response")
                 # Push simulation state to MVTRX data service each tick, built in an executor by _push_sim_state_bg.

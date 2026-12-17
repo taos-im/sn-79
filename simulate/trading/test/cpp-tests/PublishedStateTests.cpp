@@ -13,6 +13,7 @@
 
 #include "MultiAssetRunFixture.hpp"
 
+#include "MultiBookExchangeAgent.hpp"
 #include <taosim/ipc/PosixMessageQueue.hpp>
 #include <taosim/serialization/msgpack/utils.hpp>
 #include <taosim/simulation/SimulationManager.hpp>
@@ -24,6 +25,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/interprocess/mapped_region.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <boost/signals2.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -35,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -58,11 +61,23 @@ constexpr std::string_view kOutVar = "TAOSIM_TEST_PUB_OUT";
 constexpr std::string_view kMinersVar = "TAOSIM_TEST_PUB_MINERS";
 constexpr std::string_view kThreadsVar = "TAOSIM_TEST_PUB_THREADS";
 constexpr std::string_view kStepsVar = "TAOSIM_TEST_PUB_STEPS";
+// The file a child writes its exchanges' records to, one "<kind> <agent> <late state|->" a line; set, the
+// stand-in names miner 1's answers late.
+constexpr std::string_view kRecordsVar = "TAOSIM_TEST_PUB_RECORDS";
+// A single-config run's config, for the single-config child.
+constexpr std::string_view kSingleConfigVar = "TAOSIM_TEST_PUB_SINGLE_CONFIG";
+constexpr std::string_view kSingleChildTest = "PublishedStateChild.DISABLED_RunsASingleConfig";
 constexpr std::string_view kContinue = R"(stopOnRealizationFailure="0")";
 constexpr uint32_t kRealizations = 3;
 constexpr uint64_t kSteps = 6;
 constexpr uint64_t kFailTime = 2 * kStep;
 constexpr int32_t kMiners = 2;
+// The state the stand-in names as the one miner 1's answers were computed on; no published timestamp is 7.
+constexpr int32_t kLateMiner = 1;
+constexpr Timestamp kLateState = 7;
+// The volume of the order the stand-in adds under miner 1's id marked "external", as the validator adds a UI or API
+// order; no miner order has it.
+constexpr double kExternalVolume = 0.5;
 
 // Answers the run's lifecycle posts with 200, as the validator's notice route does.
 class LifecycleStub
@@ -137,12 +152,14 @@ private:
     return nullptr;
 }
 
-// Each realization's part of a published state, in flat order.
+// Each realization's part of a published state, in flat order; a single-config state, which has no backgrounds, is
+// its own one part.
 [[nodiscard]] std::vector<const msgpack::object*> parts(const msgpack::object& state)
 {
     std::vector<const msgpack::object*> out;
     const auto* backgrounds = member(state, "backgrounds");
-    if (backgrounds == nullptr || backgrounds->type != msgpack::type::ARRAY) return out;
+    if (backgrounds == nullptr) return {&state};
+    if (backgrounds->type != msgpack::type::ARRAY) return out;
     for (const auto& bg : backgrounds->via.array) {
         const auto* instances = member(bg, "instances");
         if (instances == nullptr || instances->type != msgpack::type::ARRAY) continue;
@@ -165,21 +182,23 @@ private:
 // sell above it; every third step miner 0 crosses miner 1's sell with a limit buy and miner 1 sells at market into
 // the bids; every other step each miner cancels its oldest open order in the realization, on whichever book it rests
 // (by time, then id, never by its place in the published list: see withOpenOrdersById).
-[[nodiscard]] std::string minerOrders(const msgpack::object& state, uint64_t step)
+[[nodiscard]] std::string minerOrders(const msgpack::object& state, uint64_t step, bool late = false)
 {
     struct Order
     {
         int32_t agentId;
         std::string type;
         std::function<void(msgpack::packer<taosim::serialization::BinaryStream>&)> payload;
+        bool external{};
     };
     std::vector<Order> orders;
     uint32_t clientOrderId = static_cast<uint32_t>(step * 64);
-    auto limit = [&](int32_t agentId, uint32_t direction, double price, uint32_t bookId) {
+    auto limit = [&](int32_t agentId, uint32_t direction, double price, uint32_t bookId, bool external = false) {
+        const auto volume = external ? kExternalVolume : 0.25;
         orders.push_back({agentId, "PLACE_ORDER_LIMIT", [=, id = clientOrderId++](auto& pk) {
             pk.pack_map(12);
             pk.pack("direction"); pk.pack(direction);
-            pk.pack("volume"); pk.pack(0.25);
+            pk.pack("volume"); pk.pack(volume);
             pk.pack("price"); pk.pack(price);
             pk.pack("bookId"); pk.pack(bookId);
             pk.pack("clientOrderId"); pk.pack(id);
@@ -190,7 +209,7 @@ private:
             pk.pack("currency"); pk.pack(0u);
             pk.pack("leverage"); pk.pack(0.0);
             pk.pack("settleFlag"); pk.pack(int32_t{-1});
-        }});
+        }, external});
     };
     auto market = [&](int32_t agentId, uint32_t direction, uint32_t bookId) {
         orders.push_back({agentId, "PLACE_ORDER_MARKET", [=, id = clientOrderId++](auto& pk) {
@@ -232,6 +251,9 @@ private:
         const double mid = bid && ask ? (*bid + *ask) / 2 : bid ? *bid : ask ? *ask : 300.0;
         limit(0, 0, cents(mid - 0.05), bookId);
         limit(1, 1, cents(mid + 0.05), bookId);
+        if (late && step == 1) {
+            limit(kLateMiner, 0, cents(mid - 1.0), bookId, true);
+        }
         if (step % 3 == 1) {
             limit(0, 0, cents(mid + 0.10), bookId);
             market(1, 1, bookId);
@@ -259,17 +281,32 @@ private:
     }
     taosim::serialization::BinaryStream reply;
     msgpack::packer pk{reply};
-    pk.pack_map(1);
+    pk.pack_map(late ? 2 : 1);
+    if (late) {
+        pk.pack("late");
+        pk.pack_map(1);
+        pk.pack(kLateMiner);
+        pk.pack(kLateState);
+    }
     pk.pack("responses");
     pk.pack_array(static_cast<uint32_t>(orders.size()));
     for (size_t i = 0; i < orders.size(); ++i) {
         const auto& order = orders[i];
-        pk.pack_map(4);
+        // With late answers, each of the on-time miner's instructions carries a "late" of its own, which names
+        // nothing: only the batch's member does.
+        const bool ownLate = late && order.agentId != kLateMiner;
+        pk.pack_map(4 + (ownLate ? 1 : 0) + (order.external ? 1 : 0));
         pk.pack("agentId"); pk.pack(order.agentId);
         // Distinct delays keep the orders' arrival order the order they are listed in.
         pk.pack("delay"); pk.pack(static_cast<uint64_t>(1'000'000 + 100'000 * i));
         pk.pack("type"); pk.pack(order.type);
         pk.pack("payload"); order.payload(pk);
+        if (ownLate) {
+            pk.pack("late"); pk.pack(kLateState);
+        }
+        if (order.external) {
+            pk.pack("external"); pk.pack(true);
+        }
     }
     return {reply.data(), reply.size()};
 }
@@ -279,9 +316,10 @@ private:
 class StandInValidator
 {
 public:
-    explicit StandInValidator(std::string suffix, bool miners = false)
+    explicit StandInValidator(std::string suffix, bool miners = false, bool late = false)
         : m_suffix{std::move(suffix)},
           m_miners{miners},
+          m_late{late},
           m_req{desc("taosim-req")},
           m_res{desc("taosim-res")}
     {
@@ -331,7 +369,8 @@ private:
                 m_states.emplace_back(static_cast<const char*>(region.get_address()), size);
                 if (m_miners) {
                     const auto& bytes = m_states.back();
-                    orders = minerOrders(msgpack::unpack(bytes.data(), bytes.size()).get(), m_states.size() - 1);
+                    orders = minerOrders(
+                        msgpack::unpack(bytes.data(), bytes.size()).get(), m_states.size() - 1, m_late);
                 }
             }
             const std::string_view reply =
@@ -348,6 +387,7 @@ private:
 
     std::string m_suffix;
     bool m_miners;
+    bool m_late;
     taosim::ipc::PosixMessageQueue m_req;
     taosim::ipc::PosixMessageQueue m_res;
     mutable std::mutex m_mutex;
@@ -440,11 +480,127 @@ struct PublishingRun
     std::vector<Published> published;
     std::vector<std::string> finalParts;  // each realization packed after the run, re-packed
     ChildExit exit;
+    std::vector<std::string> records;  // with late answers: the exchanges' records, as RecordCapture writes them
 };
+
+// Every record the run's exchanges emit, captured in the child as "<kind> <agent> <late state|->": 'i'nstruction,
+// 'o'rder, 't'rade, 'c'ancel or 'r'eset, the agent it is written for, and the state it names. The order record of the
+// order the stand-in marks external is 'x'.
+class RecordCapture
+{
+public:
+    explicit RecordCapture(std::span<const std::unique_ptr<Simulation>> blocks)
+    {
+        for (const auto& block : blocks) {
+            for (const auto& [bookId, signals] : block->exchange()->signals()) {
+                m_feeds.push_back(signals->L3.connect([this](taosim::L3LogEvent event) { add(event); }));
+            }
+        }
+    }
+
+    ~RecordCapture()
+    {
+        for (auto& feed : m_feeds) feed.disconnect();
+    }
+
+    RecordCapture(const RecordCapture&) = delete;
+    RecordCapture& operator=(const RecordCapture&) = delete;
+
+    void write(const fs::path& path) const
+    {
+        const std::scoped_lock lock{m_mutex};
+        std::ofstream out{path};
+        for (const auto& line : m_lines) out << line << '\n';
+    }
+
+private:
+    void add(const taosim::L3LogEvent& event)
+    {
+        const auto [kind, agentId] = std::visit(
+            [](const auto& item) -> std::pair<char, AgentId> {
+                using T = std::remove_cvref_t<decltype(item)>;
+                if constexpr (std::same_as<T, taosim::InstructionLogContext>) return {'i', item.agentId};
+                else if constexpr (std::same_as<T, OrderWithLogContext>) {
+                    const auto external = item.order->volume() == DEC(0.5);  // kExternalVolume
+                    return {external ? 'x' : 'o', item.logContext->agentId};
+                }
+                else if constexpr (std::same_as<T, TradeWithLogContext>) {
+                    return {'t', item.logContext->aggressingAgentId};
+                }
+                else if constexpr (std::same_as<T, CancellationWithLogContext>) {
+                    return {'c', item.logContext->agentId};
+                }
+                else return {'r', item.agentId};
+            },
+            event.item);
+        const std::scoped_lock lock{m_mutex};
+        m_lines.push_back(fmt::format(
+            "{} {} {}", kind, agentId, event.lateState ? std::to_string(*event.lateState) : std::string{"-"}));
+    }
+
+    mutable std::mutex m_mutex;
+    std::vector<std::string> m_lines;
+    std::vector<boost::signals2::connection> m_feeds;
+};
+
+// A captured record, read back.
+struct CapturedRecord
+{
+    char kind{};
+    AgentId agentId{};
+    std::optional<Timestamp> lateState;
+};
+
+[[nodiscard]] std::vector<CapturedRecord> readRecords(std::span<const std::string> lines)
+{
+    std::vector<CapturedRecord> records;
+    for (const auto& line : lines) {
+        std::istringstream in{line};
+        CapturedRecord record;
+        std::string late;
+        in >> record.kind >> record.agentId >> late;
+        if (late != "-") record.lateState = std::stoull(late);
+        records.push_back(record);
+    }
+    return records;
+}
+
+// Whether the records name a late answer's state as the engine should: kLateMiner's instruction, order and cancel records
+// name kLateState, and no other record names any, the order marked external included; with at least one order and one
+// instruction record of the miner, the order marked external, and one order record of the other miner, which answered
+// on time.
+[[nodiscard]] testing::AssertionResult namedOnlyForTheLateMiner(std::span<const std::string> lines)
+{
+    const auto records = readRecords(lines);
+    bool order{};
+    bool instruction{};
+    bool onTimeOrder{};
+    bool external{};
+    for (const auto& record : records) {
+        const bool named = record.kind != 't' && record.kind != 'r' && record.kind != 'x';
+        const bool own = record.agentId == kLateMiner && named;
+        if (record.lateState != (own ? std::optional{kLateState} : std::nullopt)) {
+            return testing::AssertionFailure()
+                << record.kind << " record of agent " << record.agentId << " names "
+                << (record.lateState ? std::to_string(*record.lateState) : std::string{"no state"});
+        }
+        order = order || (own && record.kind == 'o');
+        instruction = instruction || (own && record.kind == 'i');
+        onTimeOrder = onTimeOrder || (record.agentId == 0 && record.kind == 'o');
+        external = external || (record.agentId == kLateMiner && record.kind == 'x');
+    }
+    if (!order || !instruction || !onTimeOrder || !external) {
+        return testing::AssertionFailure() << "a miner wrote too few records to tell (" << records.size()
+                                           << " records: late order " << order << ", late instruction "
+                                           << instruction << ", on-time order " << onTimeOrder
+                                           << ", external order " << external << ")";
+    }
+    return testing::AssertionSuccess();
+}
 
 [[nodiscard]] PublishingRun runPublishingInChild(
     std::string_view name, std::optional<uint32_t> fail, bool miners = false, uint32_t threads = 1,
-    uint64_t steps = kSteps)
+    uint64_t steps = kSteps, bool late = false)
 {
     const auto dir = fs::temp_directory_path() / fmt::format("taosim-test-pub-{}-{}", ::getpid(), name);
     fs::remove_all(dir);
@@ -453,7 +609,7 @@ struct PublishingRun
     LifecycleStub lifecycle;
     PublishingRun out;
     {
-        StandInValidator validator{suffix, miners};
+        StandInValidator validator{suffix, miners, late};
         out.exit = runTestInChild(
             kChildTest,
             {{std::string{kIpcSuffixVar}, suffix},
@@ -462,9 +618,14 @@ struct PublishingRun
              {std::string{kOutVar}, (dir / "parts").string()},
              {std::string{kMinersVar}, miners ? std::to_string(kMiners) : std::string{}},
              {std::string{kThreadsVar}, std::to_string(threads)},
-             {std::string{kStepsVar}, std::to_string(steps)}},
+             {std::string{kStepsVar}, std::to_string(steps)},
+             {std::string{kRecordsVar}, late ? (dir / "records").string() : std::string{}}},
             dir / "child.log");
         for (const auto& state : validator.states()) out.published.push_back(parse(state));
+    }
+    if (late && out.exit.clean()) {
+        std::ifstream in{dir / "records"};
+        for (std::string line; std::getline(in, line);) out.records.push_back(line);
     }
     if (out.exit.clean()) {
         const auto bytes = readBytes(dir / "parts");
@@ -654,6 +815,24 @@ TEST(PublishedState, ARequestPackedWholeStillCarriesEveryRealization)
     }
 }
 
+// A state goes out without the handshake header until a validator answers with it, and again once one carrying it goes
+// unanswered through three resends; either way the composed request offers the header.
+TEST(PublishedState, EveryStateOffersTheHandshakeHeader)
+{
+    const MultiAssetRun run{
+        "offer", {.realizations = kRealizations, .threads = 1, .steps = kSteps, .ckptIntervalInSteps = 0}};
+    const auto orchestrator = run.build();
+    taosim::serialization::HumanReadableStream whole;
+    msgpack::pack(whole, taosim::simulation::multiasset::serialization::MultiAssetValidatorRequest{
+        .simulations = orchestrator->checkpointBlocks(),
+        .config = &orchestrator->config(),
+        .logDir = orchestrator->config().baseDir});
+    const auto oh = msgpack::unpack(whole.data(), whole.size());
+    const auto* tsn = member(oh.get(), "tsn");
+    ASSERT_NE(tsn, nullptr) << "the state does not offer the handshake header";
+    EXPECT_EQ(tsn->as<int>(), 1);
+}
+
 // Each account's open orders on a book are published in order-id order, however the engine allocated them: every
 // published part equals itself with its open orders sorted by id, on one thread and on three, and two seeded runs on
 // three threads, where the orders' addresses differ run to run, publish the same bytes at every step. Long enough for
@@ -683,6 +862,69 @@ TEST(PublishedState, AnAccountsOpenOrdersArePublishedInOrderIdOrder)
         EXPECT_EQ(a.published[step].comparable, b.published[step].comparable) << "step " << step << " differs";
     }
 }
+
+//-------------------------------------------------------------------------
+// A LATE ANSWER'S RECORDS NAME THE STATE IT WAS COMPUTED ON, end to end: the stand-in names miner
+// 1's answers late in each batch ("late": {1: kLateState}), while miner 0's instructions each carry a "late" of their
+// own, which names nothing, and one order under miner 1's id is marked "external", which is not named; the run's
+// records are captured as its exchanges emit them, in both run modes.
+
+TEST(PublishedState, ALateAnswersRecordsNameItsStateAndNoOthersDo)
+{
+    const auto run = runPublishingInChild("late", std::nullopt, true, 1, kSteps, true);
+
+    ASSERT_TRUE(run.exit.clean()) << run.exit.log;
+    EXPECT_TRUE(namedOnlyForTheLateMiner(run.records));
+}
+
+TEST(PublishedState, ASingleConfigRunNamesALateAnswersStateToo)
+{
+    const auto dir = fs::temp_directory_path() / fmt::format("taosim-test-pub-{}-single-late", ::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto suffix = fmt::format("-test-pub-{}-single-late", ::getpid());
+    LifecycleStub lifecycle;
+    std::ofstream{dir / "config.xml"} << fmt::format(
+        R"(<Simulation id="late" start="0" step="{}" duration="{}" timescale="ns" useMessagePack="1" host="127.0.0.1"
+    port="{}" generalMsgEndpoint="/account">
+    <Agents>
+        <MultiBookExchangeAgent name="EXCHANGE" priceDecimals="2" volumeDecimals="4" baseDecimals="4"
+            quoteDecimals="8" remoteAgentCount="{}" gracePeriod="0" initialPrice="300.0">
+            <Books instanceCount="1" algorithm="PriceTime"/>
+            <Balances>
+                <Base total="100.0"/>
+                <Quote total="100000.0"/>
+            </Balances>
+        </MultiBookExchangeAgent>
+        <DistributedProxyAgent/>
+    </Agents>
+</Simulation>
+)",
+        kStep, kSteps * kStep, lifecycle.port(), kMiners);
+    ChildExit exit;
+    {
+        StandInValidator validator{suffix, true, true};
+        exit = runTestInChild(
+            kSingleChildTest,
+            {{std::string{kIpcSuffixVar}, suffix},
+             {std::string{kSingleConfigVar}, (dir / "config.xml").string()},
+             {std::string{kRecordsVar}, (dir / "records").string()}},
+            dir / "child.log");
+        ASSERT_FALSE(validator.states().empty()) << "the run published no state";
+    }
+    std::vector<std::string> records;
+    std::ifstream in{dir / "records"};
+    for (std::string line; std::getline(in, line);) records.push_back(line);
+
+    ASSERT_TRUE(exit.clean()) << exit.log;
+    EXPECT_TRUE(namedOnlyForTheLateMiner(records)) << "the run is kept in " << dir;
+    if (!HasFailure()) {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+}
+
+//-------------------------------------------------------------------------
 
 // The child side of the tests above, run only when re-executed by them.
 TEST(PublishedStateChild, DISABLED_RunsAndPublishes)
@@ -715,7 +957,11 @@ TEST(PublishedStateChild, DISABLED_RunsAndPublishes)
             if (sim->currentTimestamp() >= kFailTime) throw std::runtime_error{"injected failure"};
         });
     }
+    const char* records = std::getenv(kRecordsVar.data());
+    const auto capture = records != nullptr && *records != '\0'
+        ? std::make_unique<RecordCapture>(orchestrator->checkpointBlocks()) : nullptr;
     orchestrator->run();
+    if (capture != nullptr) capture->write(records);
 
     const auto& blocks = orchestrator->checkpointBlocks();
     std::vector<std::string> parts;
@@ -730,6 +976,27 @@ TEST(PublishedStateChild, DISABLED_RunsAndPublishes)
     msgpack::packer pk{stream};
     pk.pack(parts);
     std::ofstream{out, std::ios::binary}.write(stream.data(), stream.size());
+}
+
+//-------------------------------------------------------------------------
+
+// The single-config child of ASingleConfigRunNamesALateAnswersStateToo, run only when re-executed by it.
+TEST(PublishedStateChild, DISABLED_RunsASingleConfig)
+{
+    const char* suffix = std::getenv(kIpcSuffixVar.data());
+    const char* config = std::getenv(kSingleConfigVar.data());
+    const char* records = std::getenv(kRecordsVar.data());
+    if (suffix == nullptr || *suffix == '\0' || config == nullptr || records == nullptr) {
+        GTEST_SKIP() << "runs only as the child of a PublishedState test";
+    }
+    ASSERT_TRUE(taosim::simulation::SimulationManager::s_statePublishShmName.ends_with(suffix));
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    const auto manager = taosim::simulation::SimulationManager::fromConfig(
+        config, fs::path{config}.parent_path() / "run");
+    const RecordCapture capture{manager->checkpointBlocks()};
+    manager->run();
+    capture.write(records);
 }
 
 //-------------------------------------------------------------------------

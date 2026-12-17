@@ -11,6 +11,7 @@
 #include "InstructionLogger.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 
 //-------------------------------------------------------------------------
@@ -30,6 +31,9 @@ struct L3LogEvent
         AgentResetLogContext> item;
     // Same width as ExchangeSignals::eventCounter, which mints it.
     uint64_t id;
+    // The state a late validator answer was computed on, on the instruction, order and cancel records written for
+    // its agent while the exchange handled that answer's instruction; none on every other record.
+    std::optional<Timestamp> lateState{};
 };
 
 //-------------------------------------------------------------------------

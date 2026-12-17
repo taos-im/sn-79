@@ -9,6 +9,7 @@
 #include <msgpack.hpp>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -92,6 +93,19 @@ struct DeliveredSeed
 // member names another state's timestamp (a late answer to a state sent again after a reply timeout). An answer
 // naming none, or naming it in another form, is taken, as from a validator that does not name it.
 [[nodiscard]] bool answersState(const msgpack::object& answer, Timestamp published);
+
+// The reply batch's "late" member, {agent id: state timestamp}: each agent whose answer in the batch is late (the
+// validator's query window), and the state that answer was computed on, in the unit and from the source of
+// "answers". Empty when the batch carries none; a member that is not a map reads as none, and an entry whose agent id
+// is not a non-negative int32 or whose state is not a non-negative integer is skipped. A repeated agent or member:
+// the last. Never throws.
+using LateStates = std::map<AgentId, Timestamp>;
+[[nodiscard]] LateStates readLateStates(const msgpack::object& batch);
+
+// Names, on `instruction`, read from the batch's `item`, the state its agent's answer was computed on when `late`
+// names the agent. An item marked "external": true is passed over: an order the validator adds for the UI
+// or the API under that agent's id, not its answer.
+void tagLateAnswer(const msgpack::object& item, const Message::Ptr& instruction, const LateStates& late);
 
 }  // namespace taosim::simulation
 

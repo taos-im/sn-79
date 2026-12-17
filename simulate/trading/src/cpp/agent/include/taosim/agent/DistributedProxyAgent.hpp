@@ -8,6 +8,9 @@
 #include "Agent.hpp"
 #include <common.hpp>
 
+#include <algorithm>
+#include <concepts>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +59,19 @@ public:
     void clearMessages() noexcept { m_messages.clear(); };
     void clearOrderRejects() noexcept { m_orderRejects.clear(); }
     void addOrderReject(OrderReject reject) { m_orderRejects.push_back(std::move(reject)); }
+    // Removes the rejects from `from` on that `owned` matches, in place and keeping the others in order, and returns
+    // the first one removed: a refusal reads its own without copying the batch's whole list.
+    template<std::predicate<const OrderReject&> Owned>
+    std::optional<OrderReject> takeOrderRejects(size_t from, Owned owned)
+    {
+        if (from >= m_orderRejects.size()) return std::nullopt;
+        const auto begin = m_orderRejects.begin() + static_cast<std::ptrdiff_t>(from);
+        const auto first = std::find_if(begin, m_orderRejects.end(), owned);
+        if (first == m_orderRejects.end()) return std::nullopt;
+        std::optional<OrderReject> taken{*first};
+        m_orderRejects.erase(std::remove_if(first, m_orderRejects.end(), owned), m_orderRejects.end());
+        return taken;
+    }
 
     // DIRECT DELIVERY, for a notice raised from inside order matching.
     //

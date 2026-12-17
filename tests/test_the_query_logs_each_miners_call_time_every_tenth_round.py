@@ -8,6 +8,7 @@ leaving to its answer read, with the miner's own process time and the state's ti
 every CALL_TIMES_EVERY rounds.
 """
 import asyncio
+import time
 from types import SimpleNamespace
 
 import taos.im.validator.query as q
@@ -59,7 +60,26 @@ def test_a_cancelled_call_keeps_its_time_to_the_cancel():
     axons = [{"delay": 0.02}, {"delay": 1.0}]
     self_ = _fake_self(axons, global_timeout=0.10)
     asyncio.run(_fanout(self_, [0, 1]))
-    assert 0.08 < self_._call_times[1] < 0.5
+    assert 0 < self_._call_times[1] < 0.5
+
+
+def test_a_call_that_starts_late_keeps_its_time_to_the_cancel():
+    """The wait's deadline starts before the calls first run, and each call is timed from its own start: on a loaded
+    host a call can start tens of milliseconds after the deadline did, and its time to the cancel is that much less
+    than the timeout. A task that holds the loop for 50 ms in between stands for the load."""
+    axons = [{"delay": 0.02}, {"delay": 1.0}]
+    self_ = _fake_self(axons, global_timeout=0.10)
+
+    async def loaded():
+        async def hold_the_loop():
+            time.sleep(0.05)
+
+        holder = asyncio.get_running_loop().create_task(hold_the_loop())
+        await _fanout(self_, [0, 1])
+        await holder
+
+    asyncio.run(loaded())
+    assert 0 < self_._call_times[1] < 0.5
 
 
 def test_the_line_names_the_state_and_every_miners_call():

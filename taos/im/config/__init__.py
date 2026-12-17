@@ -1203,6 +1203,16 @@ def add_im_validator_args(cls, parser):
     )
 
     parser.add_argument(
+        "--neuron.unbacked_notices",
+        type=int,
+        help="Exchange mode: tell each owner of an order the exchange cancelled because the chain no longer backed "
+             "it with an EUB notice naming the currency and the shortfall. 1 (the default) sends it; an exchange "
+             "state carries notices as a plain dict, so a miner that does not know the kind receives it as one. 0 "
+             "sends none; the order's own cancellation notice is sent either way.",
+        default=1,
+    )
+
+    parser.add_argument(
         "--neuron.ship_unknown_verdicts",
         type=int,
         help="Exchange mode: ship a correction marked unknown for a settlement the validator cannot decide.",
@@ -1309,6 +1319,43 @@ def add_im_validator_args(cls, parser):
         dest="neuron.query_prebuilt",
         help="Build and sign each request as it is sent.",
         default=False,
+    )
+
+    parser.add_argument(
+        "--neuron.query_binary",
+        action="store_true",
+        help="With --neuron.query_prebuilt, simulation mode: a miner whose replies say it reads the binary wire gets "
+             "its request as one msgpack body on the binary route instead of base64 inside JSON, and JSON again in "
+             "the same round if that route answers 404. Off by default; --neuron.query_binary turns it on.",
+        default=False,
+    )
+
+    parser.add_argument(
+        "--neuron.no_query_binary",
+        action="store_false",
+        dest="neuron.query_binary",
+        help="Send every miner the JSON route's request.",
+        default=False,
+    )
+
+    parser.add_argument(
+        "--neuron.query_window",
+        type=float,
+        help="Seconds each miner's call is waited for in its own round, from its own request's start. A call still "
+             "pending then is kept open, not cancelled: its uid gets no request in the next round, and its answer is "
+             "taken there as a late answer, whose orders land in the step it is delivered with, past the minimum "
+             "delay by how far past the window it came. Fan-out path, simulation mode. On by default at 2.5. 0 "
+             "turns it off: each call is cut at --neuron.timeout and the round's wait at "
+             "--neuron.global_query_timeout.",
+        default=2.5,
+    )
+
+    parser.add_argument(
+        "--neuron.query_hard_cap",
+        type=float,
+        help="With --neuron.query_window: the timeout each call is sent with, in seconds. A call kept open that "
+             "reaches it without an answer is a miss.",
+        default=4.0,
     )
 
     parser.add_argument(

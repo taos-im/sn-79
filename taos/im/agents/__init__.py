@@ -1023,8 +1023,40 @@ class FinanceAgentBase(SimulationAgent):
                 publish_interval=getattr(self.config, "publish_interval", 1_000_000_000),
                 retention_mins=self.event_lookback_minutes,
             )
-        
-    
+
+    def _carry_event_history_into_a_new_run(self, state) -> None:
+        """Move a validator's event history onto a new simulation run's clock when the run changes.
+
+        A run starts its clock again, and AgentEventHistory trims against the latest time it holds, so a
+        history carried across a run change unmoved keeps every event of the new run, and an agent's
+        memory grows for as long as the miner runs. The run is the state's simulation_id. A clock going
+        backwards is the signal only when the id is missing on either side.
+        """
+        hotkey = state.dendrite.hotkey
+        clocks = getattr(self, "_event_history_runs", None)
+        if clocks is None:
+            clocks = self._event_history_runs = {}
+        sim_id = getattr(state.config, "simulation_id", None)
+        ts = int(state.timestamp)
+        previous = clocks.get(hotkey)
+        clocks[hotkey] = (sim_id, ts)
+        if previous is None:
+            return
+        old_id, old_ts = previous
+        if sim_id is not None and old_id is not None:
+            changed = sim_id != old_id
+        else:
+            changed = ts < old_ts
+        if not changed:
+            return
+        carry = getattr(self.event_history.get(hotkey), "carry_into_new_run", None)
+        if carry is not None:
+            carry(old_ts, ts)
+            bt.logging.info(
+                f"Simulation run changed for validator {hotkey} ({old_id} -> {sim_id}): "
+                f"event history carried onto the new run's clock"
+            )
+
     def log_order_event(self, event : LimitOrderPlacementEvent | MarketOrderPlacementEvent, state : MarketSimulationStateUpdate | ExchangeStateUpdate):
         """Log LimitOrderPlacementEvent or MarketOrderPlacementEvent to CSV.
 
@@ -1134,10 +1166,12 @@ class FinanceAgentBase(SimulationAgent):
         self.accounts = state.accounts[self.uid]
         self.events = cast(list, state.notices[self.uid])
         
-        if state.dendrite.hotkey not in self.event_history or not self.event_history[state.dendrite.hotkey]:            
-            self.load_event_history(state)        
+        if state.dendrite.hotkey not in self.event_history or not self.event_history[state.dendrite.hotkey]:
+            self.load_event_history(state)
+        self._carry_event_history_into_a_new_run(state)
         self.event_history[state.dendrite.hotkey].append(state)
-        
+
+
         simulation_ended = False
         # THE END EVENT ITSELF, not whatever the loops leave bound.
         #
@@ -1396,6 +1430,35 @@ class FinanceAgentBase(SimulationAgent):
 
         Args:
             event (InstructionDroppedEvent): The drop, with its book, instruction type, reason, count and round.
+
+        Returns:
+            None
+        """
+        pass
+
+    def onUnbackedCancel(self, event : UnbackedCancelEvent) -> None:
+        """
+        Handler for an order the exchange cancelled because the chain no longer backed it (exchange mode): the
+        account's resting orders reserved more than the chain held in a currency, so the newest were cancelled until
+        what is reserved fit. The order's own cancellation notice arrives as for any cancel; see UnbackedCancelEvent.
+
+        Args:
+            event (UnbackedCancelEvent): The cancel, with its book, ids, the currency and the shortfall.
+
+        Returns:
+            None
+        """
+        pass
+
+    def onSLTPCloseRefused(self, event : SLTPCloseRefusedEvent) -> None:
+        """
+        Handler for a stop-loss or take-profit close the exchange's pool refused (exchange mode): the close was dropped,
+        not re-armed, so the position it would have closed stays open. The originating order is not refused and keeps
+        its fills. See SLTPCloseRefusedEvent.
+
+        Args:
+            event (SLTPCloseRefusedEvent): The refused close, with its book, the originating order's ids, the close's
+                side and size, and the pool's refusal code.
 
         Returns:
             None
@@ -1787,6 +1850,10 @@ class FinanceAgent(FinanceAgentBase):
                         self.onPriceBand(event)
                     case "EDA":
                         self.onInstructionDropped(event)
+                    case "EUB":
+                        self.onUnbackedCancel(event)
+                    case "ECR":
+                        self.onSLTPCloseRefused(event)
                     case _:
                         pass
             except Exception:

@@ -90,7 +90,9 @@ void packNotice(
     } else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_REPLACE_ORDER") {
         o.pack_map(10);
     } else if (msg->type == "EVENT_TRADE") {
-        o.pack_map(22);
+        const auto pld = std::dynamic_pointer_cast<DistributedAgentResponsePayload>(msg->payload);
+        const auto subPld = std::dynamic_pointer_cast<EventTradePayload>(pld->payload);
+        o.pack_map(subPld->trade.publishedRemaining() ? 24 : 22);
     } else if (msg->type == "RESPONSE_DISTRIBUTED_CANCEL_ORDERS" 
         || msg->type == "ERROR_RESPONSE_DISTRIBUTED_CANCEL_ORDERS") {
         o.pack_map(5);
@@ -99,6 +101,8 @@ void packNotice(
         o.pack_map(5);
     } else if (msg->type == "RESPONSE_DISTRIBUTED_RESET_AGENT"
         || msg->type == "ERROR_RESPONSE_DISTRIBUTED_RESET_AGENT") {
+        o.pack_map(4);
+    } else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_RETIRE_TRADER") {
         o.pack_map(4);
     } else if (msg->type == "EVENT_SIMULATION_END") {
         o.pack_map(3);
@@ -426,6 +430,14 @@ void packNotice(
 
         o.pack("Toi"s);
         o.pack(subPld->context.aggressingOriginatingOrderId);
+
+        if (const auto* remaining = subPld->trade.publishedRemaining()) {
+            o.pack("Tr"s);
+            o.pack(*remaining->aggressing);
+
+            o.pack("Mr"s);
+            o.pack(*remaining->resting);
+        }
     }
     else if (msg->type == "RESPONSE_DISTRIBUTED_CANCEL_ORDERS") {
         const auto pld = std::dynamic_pointer_cast<DistributedAgentResponsePayload>(msg->payload);
@@ -620,6 +632,11 @@ void packNotice(
 
         o.pack("m"s);
         o.pack(subPld != nullptr ? subPld->errorPayload->message : detail::refusalReason(msg));
+    }
+    // A trader's retirement is confirmed by the notice alone; its refusal says why.
+    else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_RETIRE_TRADER") {
+        o.pack("m"s);
+        o.pack(detail::refusalReason(msg));
     }
     else if (msg->type == "ERROR_RESPONSE_DISTRIBUTED_RESET_AGENT"
         && detail::typedError<ResetAgentsErrorResponsePayload>(msg) == nullptr) {

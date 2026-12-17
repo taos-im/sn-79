@@ -46,6 +46,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from GenTRX.src.gradient_store import GradientStore
+from GenTRX.src.pending_rows import PendingRows
 from GenTRX.src.version import TRAIN_REGIME_VERSION, checkpoint_stamp
 
 logger = logging.getLogger("GenTRX.src.gradient_server")
@@ -338,6 +339,7 @@ class GradientAggregator:
         is_aggregator: bool = True,
         parquet_interval_ns: int = 300_000_000_000,  # 5 min, matches training window
         max_pending_rows_per_book: int = 30_000,
+        pending_save_interval_s: float = 30.0,
         loop_sleep_s: float = 5.0,
         round_grace_s: float = 30.0,
         max_gradient_bytes: int = 20 * 1024 * 1024,
@@ -692,7 +694,7 @@ class GradientAggregator:
         # restart resumes the existing data). A genuine rollover detected at
         # runtime still cleans up.
         self._no_startup_cleanup: bool = no_startup_cleanup
-        self._pending_rows: dict[int, list[dict]] = {}  # book_id → rows
+        self._pending_rows: dict[int, PendingRows] = {}  # book_id → rows
         self._pending_interval_start: dict[int, int] = {}  # book_id → interval start ts
         # Page size: a book flushes a parquet once its staging buffer reaches
         # this many rows, so active books emit uniform fixed-row pages. The
@@ -738,6 +740,8 @@ class GradientAggregator:
             f"pending_rows.{self._mode}.msgpack" if self._mode else "pending_rows.msgpack"
         )
         self._last_pending_save_ts: float = 0.0
+        # The staging file holds every book's buffer, so it is written once an interval, not every loop.
+        self._pending_save_interval_s: float = max(0.0, float(pending_save_interval_s))
         self._ingest_ticks: int = 0
         self._ingest_books: int = 0
         self._ingest_events: int = 0
@@ -2247,7 +2251,8 @@ class GradientAggregator:
             payload = _mp.packb(
                 {
                     "pending_rows": {
-                        str(bid): rows for bid, rows in self._pending_rows.items()
+                        str(bid): (rows.to_payload() if isinstance(rows, PendingRows) else list(rows))
+                        for bid, rows in list(self._pending_rows.items())
                     },
                     "interval_start": {
                         str(bid): ts for bid, ts in self._pending_interval_start.items()
@@ -2269,6 +2274,9 @@ class GradientAggregator:
             tmp.rename(self._pending_staging_path)
         except Exception as exc:
             logger.debug("pending rows persist failed: %s", exc)
+
+    def _pending_save_due(self, now: float) -> bool:
+        return now - self._last_pending_save_ts >= self._pending_save_interval_s
 
     def _restore_pending_rows(self) -> None:
         """Restore in-progress parquet buffer from local disk after restart.
@@ -2297,7 +2305,7 @@ class GradientAggregator:
 
             for bid_str, rows in pending.items():
                 bid = int(bid_str)
-                self._pending_rows[bid] = rows
+                self._pending_rows[bid] = PendingRows.from_payload(rows)
                 self._pending_interval_start[bid] = int(interval_start.get(bid_str, 0))
                 self._last_ts[bid] = int(last_ts.get(bid_str, 0))
                 # Initialise engine placeholder so _process_tick's
@@ -2751,10 +2759,10 @@ class GradientAggregator:
                         )
                     self._last_round_log_ts = _now
 
-                # Persist pending rows every loop iteration (~5s) so restarts
-                # lose at most one loop tick of accumulation.
-                self._save_pending_rows()
-                self._last_pending_save_ts = _now
+                # Persist pending rows once an interval, so a restart loses at most that interval of accumulation.
+                if self._pending_save_due(_now):
+                    self._save_pending_rows()
+                    self._last_pending_save_ts = _now
 
                 # Step 4: check if current round is complete → aggregate
                 # Fallback path when the validator stops pushing POST /round
@@ -3073,6 +3081,27 @@ class GradientAggregator:
 
         return False
 
+    def _memory_summary(self) -> dict:
+        """The process's resident memory and the sizes of the stores that grow with the run's data, so a growth can be
+        read against its source. Counts only: each store is snapshotted, never walked under another thread's lock."""
+        rss = 0
+        try:
+            with open("/proc/self/statm") as f:
+                rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, IndexError):
+            pass
+        return {
+            "rss_gb": round(rss / 2**30, 3),
+            "pending_rows": sum(len(rows) for rows in list(self._pending_rows.values())),
+            "reorder_buf": len(self._reorder_buf),
+            "engines": len(self._engines),
+            "pages": sum(len(pages) for pages in list(self._written_parquets.values())),
+            "page_rounds": len(self._page_last_round),
+            "val_rounds": len(self._round_val_books),
+            "uploads": len(self._grad_uploaded_at),
+            "assignments": len(self._assignments) + len(self._prev_round_assignments),
+        }
+
     def _aggregate_round(self) -> None:
         """Score and aggregate gradients for the current round.
 
@@ -3085,6 +3114,11 @@ class GradientAggregator:
         POST /round). Filters by `round == self._agg_round` so we only pick
         up entries that belong to the round we're aggregating.
         """
+        logger.info(
+            "[GTX] round=%d memory %s",
+            self._agg_round,
+            " ".join(f"{k}={v}" for k, v in self._memory_summary().items()),
+        )
         round_assignments = []
         for source in (dict(self._assignments), dict(self._prev_round_assignments)):
             for uid, a in source.items():
@@ -5078,7 +5112,7 @@ class GradientAggregator:
                 self._engines[book_id] = MatchingEngine()
                 self._last_ts[book_id] = 0
                 self._session_open_mid[book_id] = None
-                self._pending_rows[book_id] = []
+                self._pending_rows[book_id] = PendingRows()
                 self._pending_interval_start[book_id] = 0
 
             engine = self._engines[book_id]
@@ -5219,13 +5253,16 @@ class GradientAggregator:
     def _flush_book_parquet_locked(
         self, book_id, _io, np, pa, pq, LOB_DEPTH, order_stream_schema
     ):
-        rows = list(self._pending_rows.get(book_id, []))
-        if not rows:
+        pending = self._pending_rows.get(book_id)
+        if not pending:
             return
-        rows.sort(key=lambda r: r["timestamp"])
+        if not isinstance(pending, PendingRows):
+            pending = self._pending_rows[book_id] = PendingRows(pending)
+        n = len(pending)
+        page = pending.page(n)
 
-        ts_min = rows[0]["timestamp"]
-        ts_max = rows[-1]["timestamp"]
+        ts_min = int(page["timestamp"][0])
+        ts_max = int(page["timestamp"][-1])
         tag_start = _ts_to_tag(ts_min)
         tag_end = _ts_to_tag(ts_max)
         pq_filename = f"{tag_start}-{tag_end}.parquet"
@@ -5245,31 +5282,21 @@ class GradientAggregator:
 
         try:
             columns = {
-                "timestamp": pa.array(
-                    [r["timestamp"] for r in rows], type=pa.timestamp("ns")
-                ),
-                "order_type": np.array([r["order_type"] for r in rows], dtype=np.int8),
-                "rel_price": np.array([r["rel_price"] for r in rows], dtype=np.int64),
-                "volume_int": np.array([r["volume_int"] for r in rows], dtype=np.int32),
-                "volume_dec": np.array(
-                    [r["volume_dec"] for r in rows], dtype=np.float32
-                ),
-                "interval_ns": np.array(
-                    [r["interval_ns"] for r in rows], dtype=np.int64
-                ),
-                "mid_price": np.array([r["mid_price"] for r in rows], dtype=np.int64),
-                "time_of_day_s": np.array(
-                    [r["time_of_day_s"] for r in rows], dtype=np.int32
-                ),
-                "mid_price_delta": np.array(
-                    [r["mid_price_delta"] for r in rows], dtype=np.int64
-                ),
+                "timestamp": pa.array(page["timestamp"], type=pa.timestamp("ns")),
+                "order_type": page["order_type"].astype(np.int8),
+                "rel_price": page["rel_price"],
+                "volume_int": page["volume_int"].astype(np.int32),
+                "volume_dec": page["volume_dec"].astype(np.float32),
+                "interval_ns": page["interval_ns"],
+                "mid_price": page["mid_price"],
+                "time_of_day_s": page["time_of_day_s"].astype(np.int32),
+                "mid_price_delta": page["mid_price_delta"],
             }
             for i in range(LOB_DEPTH):
                 k_ask = f"lob_ask_vol_{i + 1}"
                 k_bid = f"lob_bid_vol_{i + 1}"
-                columns[k_ask] = np.array([r[k_ask] for r in rows], dtype=np.float64)
-                columns[k_bid] = np.array([r[k_bid] for r in rows], dtype=np.float64)
+                columns[k_ask] = page[k_ask]
+                columns[k_bid] = page[k_bid]
 
             table = pa.table(columns, schema=order_stream_schema())
             buf = _io.BytesIO()
@@ -5293,7 +5320,7 @@ class GradientAggregator:
             logger.debug(
                 "[GTX] Parquet flushed: book %d, %d rows, %s",
                 book_id,
-                len(rows),
+                n,
                 pq_filename,
             )
             # Mirror to local cache so scoring reads hit disk instead of
@@ -5317,11 +5344,9 @@ class GradientAggregator:
             if book_id not in self._written_parquets:
                 self._written_parquets[book_id] = []
             self._written_parquets[book_id].append((pq_filename, ts_min, ts_max))
-            del self._pending_rows[book_id][: len(rows)]
-            if self._pending_rows[book_id]:
-                self._pending_interval_start[book_id] = self._pending_rows[book_id][0][
-                    "timestamp"
-                ]
+            del pending[:n]
+            if pending:
+                self._pending_interval_start[book_id] = pending.first_timestamp()
             else:
                 self._pending_interval_start[book_id] = 0
         except Exception as exc:
@@ -6343,6 +6368,10 @@ if __name__ == "__main__":
 
     app.include_router(router)
     aggregator.start()
+    # Saves are an interval apart, so the buffer is saved once more on the way out.
+    import atexit
+
+    atexit.register(aggregator._save_pending_rows)
 
     # Single-line runtime version snapshot so bug reports carry exact
     # versions even though the Python pin is now open-ended (>=3.10).

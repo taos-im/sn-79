@@ -50,7 +50,7 @@ std::optional<decimal_t> fitALGOSliceToFloor(
     decimal_t affordable,
     decimal_t sizeFloor) noexcept
 {
-    if (remaining < sizeFloor || affordable < sizeFloor) return std::nullopt;
+    if (remaining < sizeFloor || affordable < sizeFloor) return {};
     return std::min({std::max(slice, sizeFloor), remaining, affordable});
 }
 
@@ -117,12 +117,12 @@ void ALGOTraderVolumeStats::pushLevels(
 }
 
 //-------------------------------------------------------------------------
-
 // One GARCH step, on one return from the shared clock.
 //
 // Kept apart from pushLevels because GARCH is defined on regularly sampled returns: the agent's
 // own depth tick is `volumeStatsPeriod` plus a market-feed latency draw, so returns taken between
 // two mid quotes read at that tick would be irregularly spaced.
+
 void ALGOTraderVolumeStats::pushReturn(double logReturn)
 {
     if (!std::isfinite(logReturn)) return;
@@ -148,11 +148,11 @@ void ALGOTraderVolumeStats::setReturnPeriod(Timestamp period)
 }
 
 //-------------------------------------------------------------------------
-
 // A daily volatility, which is what `activationMidpoint` is stated in. The square-root-of-time
 // scaling has to use the interval the recursion is actually stepped on, which is the bar
 // period, not the agent's own depth tick. Those were assumed equal and never were: the tick
 // carries a latency draw on top of `volumeStatsPeriod`.
+
 double ALGOTraderVolumeStats::estimatedVolatility() const noexcept
 {
     const double step = m_returnPeriod > 0 ? static_cast<double>(m_returnPeriod)
@@ -165,8 +165,11 @@ double ALGOTraderVolumeStats::estimatedVolatility() const noexcept
 double ALGOTraderVolumeStats::volumeSum(
     std::span<const taosim::stats::L2Level> side, size_t depth)
 {
-    auto volumesView = side | views::take(depth) | views::transform(&taosim::stats::L2Level::quantity);
-    return taosim::util::decimal2double(ranges::accumulate(volumesView, decimal_t{}));
+    auto volumesView = side
+        | ranges::views::take(depth)
+        | ranges::views::transform(&taosim::stats::L2Level::quantity);
+
+    return taosim::util::decimal2double(ranges::accumulate(volumesView, 0_dec));
 }
 
 //-------------------------------------------------------------------------
@@ -176,11 +179,11 @@ double ALGOTraderVolumeStats::slopeOLS(std::span<const BookLevel> side)
     using boost::math::statistics::simple_ordinary_least_squares;
 
     auto sidePriceAsDoubleView = side
-        | views::transform(&BookLevel::price)
-        | views::transform(&taosim::util::decimal2double);
+        | ranges::views::transform(&BookLevel::price)
+        | ranges::views::transform(&taosim::util::decimal2double);
 
     const auto x = sidePriceAsDoubleView | ranges::to<std::vector>;
-    const auto y = sidePriceAsDoubleView | views::partial_sum | ranges::to<std::vector>;
+    const auto y = sidePriceAsDoubleView | ranges::views::partial_sum | ranges::to<std::vector>;
 
     [[maybe_unused]] const auto [c0, c1] = simple_ordinary_least_squares(x, y);
 
@@ -202,7 +205,7 @@ void ALGOTraderVolumeStats::push(const Trade& trade)
 
 double ALGOTraderVolumeStats::bucketPriceDouble(const VolBucket& b) const noexcept
 {
-    if (b.sumVol == decimal_t{}) [[unlikely]] {
+    if (b.sumVol == 0_dec) [[unlikely]] {
         return 0.0;
     }
     return util::decimal2double(b.sumPriceVol / b.sumVol);
@@ -269,14 +272,9 @@ void ALGOTraderVolumeStats::rebuildIncremental()
     m_logRetSum = 0.0;
     m_logRetSumSq = 0.0;
 
-    // m_queue is a heap; iterate its trades in ascending-timestamp order. This
-    // O(n log n) pass runs once (on first push, incl. after a checkpoint restore).
-    std::vector<TimestampedVolume> ordered{m_queue.underlying()};
-    std::sort(ordered.begin(), ordered.end(),
-        [](const TimestampedVolume& a, const TimestampedVolume& b) noexcept {
-            return a.timestamp < b.timestamp;
-        });
-    for (const TimestampedVolume& tv : ordered) {
+    // m_queue is a heap; iterate its trades in ascending-timestamp order.
+    // This O(n log n) pass runs once (on first push, incl. after a checkpoint restore).
+    for (const auto& tv : auto{m_queue.underlying()} | ranges::actions::stable_sort(std::less{})) {
         addTradeIncremental(tv);
     }
     m_incBuilt = true;
@@ -930,23 +928,24 @@ double ALGOTraderAgent::wakeupProb(ALGOTraderState& state, double fundDist)
 }
 
 //-------------------------------------------------------------------------
-
 // Parent order as a fraction of estimated daily volume when `parentOrderAdvFraction` is set,
 // else the absolute Rayleigh draw. Daily is extrapolated from an hour of bars.
-decimal_t ALGOTraderAgent::drawNewVolume(BookId bookId, uint32_t baseDecimals) {
-        if (m_parentOrderAdvFraction > 0.0) {
-            const auto window = simulation()->exchange()->statsHub()->window(bookId, m_advBars);
-            if (window.seconds > 0.0 && window.volume > 0.0) {
-                const double dailyVolume = window.volume / window.seconds * 86'400.0;
-                const double scale = m_parentOrderAdvFraction * dailyVolume;
-                if (scale > 0.0) {
-                    taosim::stats::RayleighDistribution scaled{scale, 1.0};
-                    return util::double2decimal(scaled.sample(*m_rng), baseDecimals);
-                }
+
+decimal_t ALGOTraderAgent::drawNewVolume(BookId bookId, uint32_t baseDecimals)
+{
+    if (m_parentOrderAdvFraction > 0.0) {
+        const auto window = simulation()->exchange()->statsHub()->window(bookId, m_advBars);
+        if (window.seconds > 0.0 && window.volume > 0.0) {
+            const double dailyVolume = window.volume / window.seconds * 86'400.0;
+            const double scale = m_parentOrderAdvFraction * dailyVolume;
+            if (scale > 0.0) {
+                taosim::stats::RayleighDistribution scaled{scale, 1.0};
+                return util::double2decimal(scaled.sample(*m_rng), baseDecimals);
             }
         }
-        const double rayleighDraw = m_volumeDrawDistribution->sample(*m_rng);
-        return  util::double2decimal(rayleighDraw,baseDecimals);
+    }
+    const double rayleighDraw = m_volumeDrawDistribution->sample(*m_rng);
+    return util::double2decimal(rayleighDraw,baseDecimals);
 }
 
 //-------------------------------------------------------------------------
@@ -959,14 +958,20 @@ Timestamp ALGOTraderAgent::orderPlacementLatency()
 
 //-------------------------------------------------------------------------
 
-Timestamp ALGOTraderAgent::marketFeedLatency() {
+Timestamp ALGOTraderAgent::marketFeedLatency()
+{
     return static_cast<Timestamp>(std::min(std::abs(m_marketFeedLatencyDistribution(*m_rng)),
         m_marketFeedLatencyDistribution.mean() + 3.0 * m_marketFeedLatencyDistribution.stddev()));
 }
 
-Timestamp ALGOTraderAgent::decisionMakingDelay() {
-        return static_cast<Timestamp>(std::min(std::abs(m_delay(*m_rng)),
-            m_delay.mean() + 3.0 * m_delay.stddev()));
+//-------------------------------------------------------------------------
+
+Timestamp ALGOTraderAgent::decisionMakingDelay()
+{
+    return static_cast<Timestamp>(std::min(
+        std::abs(m_delay(*m_rng)),
+        m_delay.mean() + 3.0 * m_delay.stddev()
+    ));
 }
 //-------------------------------------------------------------------------
 

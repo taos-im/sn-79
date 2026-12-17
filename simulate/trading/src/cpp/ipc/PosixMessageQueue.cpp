@@ -144,12 +144,14 @@ std::optional<size_t> sendAndAwaitReply(
     const std::function<bool()>& abandon,
     const std::function<void(std::string_view)>& onRetry,
     std::chrono::nanoseconds slice,
-    const std::function<bool(size_t)>& accept)
+    const std::function<bool(size_t)>& accept,
+    std::optional<std::chrono::nanoseconds> resendAfter)
 {
     using clock = std::chrono::steady_clock;
-    const auto fullWait = res.timeout()
+    auto fullWait = res.timeout()
         ? std::optional{std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(*res.timeout())}}
         : std::nullopt;
+    if (resendAfter && (!fullWait || *resendAfter < *fullWait)) fullWait = resendAfter;
     const std::span<const char> out{std::bit_cast<const char*>(&request), sizeof(request)};
     while (!abandon()) {
         if (!sendFreshRequest(req, res, out)) {

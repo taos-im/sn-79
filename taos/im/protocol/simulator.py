@@ -93,6 +93,22 @@ def with_capped(response: dict, pairs) -> dict:
     return {**response, "capped": [[int(u), int(b)] for u, b in pairs]}
 
 
+def with_late(response: dict, states) -> dict:
+    """The batch with the state each late answer answered (neuron.query_window): agent id to that state's timestamp,
+    beside "answers", which names this batch's own state. None or empty leaves the key out."""
+    if not states:
+        return response
+    return {**response, "late": {int(u): int(ts) for u, ts in states.items()}}
+
+
+def with_external(response: dict, instructions) -> dict:
+    """The batch with the orders the validator adds for the UI and the API appended, each marked "external": they sit
+    under a miner's uid but are not its answer, so the engine reads no late state for them. The list is not changed."""
+    if not instructions:
+        return response
+    return {**response, "responses": [*response["responses"], *({**i, "external": True} for i in instructions)]}
+
+
 def response_batch(miner_responses: list) -> dict:
     """The simulator's batch for the miners' responses; PackedOrders (neuron.orders_packed) stay encoded, in their
     place."""

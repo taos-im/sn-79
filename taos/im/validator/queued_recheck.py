@@ -5,7 +5,9 @@ and the order's nonce.
 
 An order is queued with a nonce within 30 s of the data service's clock and kept in the queue for up to 300 s; an
 order the validator fetches must carry a nonce within both of those of the validator's clock, and each signed order is
-used once. A batch shares one nonce, so an order is known by its hotkey, nonce, batch index and source. The seen set
+used once. A batch shares one nonce, so an order is known by its hotkey, nonce, signed form (its order hash) and batch
+index; the source label is not signed, so it is no part of the key and a broadcast copy under another label is the same
+order. The seen set
 is recorded only once the signature verifies, so an entry that is not genuine cannot spend a genuine order's nonce,
 and it is kept in memory."""
 
@@ -55,7 +57,7 @@ def owner_refusal(uid, hotkey: str, coldkey: str, metagraph, bm_by_uid: dict) ->
 
 
 class SeenNonces:
-    """The signed orders already taken, by hotkey, nonce, batch index and source, over the queue's window."""
+    """The signed orders already taken, by hotkey, nonce, order hash and batch index, over the queue's window."""
 
     def __init__(self) -> None:
         self._seen: dict[tuple, int] = {}
@@ -68,8 +70,8 @@ class SeenNonces:
         return (
             str(meta.get("hotkey", "")),
             int(meta.get("nonce")),
+            str(meta.get("order_hash", "")).lower(),
             str(meta.get("batch_index")),
-            str(meta.get("source") or ""),
         )
 
     def replayed(self, meta: dict) -> bool:

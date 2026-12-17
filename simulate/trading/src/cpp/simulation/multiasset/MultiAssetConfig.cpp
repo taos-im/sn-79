@@ -78,6 +78,10 @@ MultiAssetConfig MultiAssetConfig::fromXML(
         .traceTime = node.attribute("traceTime").as_bool(),
         .measureStepWallClockTime = node.attribute("measureStepWallClockTime").as_bool(),
         .stopOnRealizationFailure = node.attribute("stopOnRealizationFailure").as_bool(true),
+        .tradeRemaining = node.attribute("tradeRemaining").as_bool(),
+        .fullDepthFirstState = node.attribute("fullDepthFirstState").as_bool(),
+        .bookChecksumEvery = node.attribute("bookChecksumEvery").as_uint(0),
+        .bookChecksumDepth = node.attribute("bookChecksumDepth").as_uint(21),
         // The validator's address for the lifecycle notices, read from the wrapper root
         // with SimulationManager's attribute names and defaults (SimulationManager.cpp
         // fromConfig); a background's own host/port is ignored, as documented.

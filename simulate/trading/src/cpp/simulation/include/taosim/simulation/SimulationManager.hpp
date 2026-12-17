@@ -5,6 +5,7 @@
 #pragma once
 
 #include <Simulation.hpp>
+#include <taosim/simulation/StateHandshake.hpp>
 #include <taosim/checkpoint/CheckpointToken.hpp>
 #include <taosim/checkpoint/CheckpointManager.hpp>
 #include <taosim/ipc/ipc.hpp>
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -153,11 +155,17 @@ private:
     bool m_leaving{false};
     std::unique_ptr<ipc::PosixMessageQueue> m_validatorReqMessageQueue;
     std::unique_ptr<ipc::PosixMessageQueue> m_validatorResMessageQueue;
+    StateHandshake m_handshake;
     bool m_useMessagePack{};
     bool m_replayMode{};
     std::unique_ptr<replay::ReplayManager> m_replayManager;
     std::unique_ptr<checkpoint::CheckpointManager> m_checkpointManager;
     bool m_measureStepWallClockTime{};
+    bool m_fullDepthPending{};  // fullDepthFirstState: states list every order until one is answered
+    std::set<BookId> m_fullDepthBooks;  // from the validator's answer: listed whole until a state is answered
+    uint32_t m_bookChecksumEvery{};  // every N-th publish each book carries the validator's book checksum ('h')
+    uint32_t m_bookChecksumDepth{21};  // over the best N price levels a side ('hd'; 0: every order)
+    uint64_t m_publishCount{};
     struct {
         using Measurement = decltype(std::chrono::high_resolution_clock::now());
         std::optional<Measurement>

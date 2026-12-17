@@ -26,6 +26,7 @@ add_executable(taosim-tests
     SpecialOrderTypeTests.cpp
     SLTPContainerTests.cpp
     SLTPCloseDrainsItsFiredSlotTests.cpp
+    SLTPArmedCheckpointTests.cpp
     QuoteBasedOrderTests.cpp
     LoanSettlementTests.cpp
     L3FmtTests.cpp
@@ -50,8 +51,11 @@ add_executable(taosim-tests
     LifecycleNoticeTests.cpp
     ValidatorQueuePairingTests.cpp
     ValidatorAnswerStateTests.cpp
+    StateHandshakeTests.cpp
+    ValidatorAnswerWaitTests.cpp
     InstructionDelayBoundTests.cpp
     CappedPairsTests.cpp
+    LateStatesTests.cpp
     RunDirSelectionTests.cpp
     PublishStopTests.cpp
     ResumeLogFilesTests.cpp
@@ -61,6 +65,7 @@ add_executable(taosim-tests
     FundamentalSeedTests.cpp
     RunClassFilesTests.cpp
     AccountPackTests.cpp
+    BookEventReplayTests.cpp
 )
 # Some test sources are not present in every distribution of this tree; guard on existence so the
 # target always configures.

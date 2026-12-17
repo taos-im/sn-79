@@ -77,6 +77,49 @@ void SLTPContainer::onOrderCreated(const OnOrderCreatedContext& ctx)
 
 //-------------------------------------------------------------------------
 
+void SLTPContainer::undoCover(BookId bookId, AgentId agentId, const SLTPCoverRecord& record)
+{
+    if (bookId >= m_books.size() || record.pieces.empty()) return;
+    auto& perBook = m_books[bookId];
+    auto& sides = perBook.openSlots[agentId];
+    for (auto piece = record.pieces.rbegin(); piece != record.pieces.rend(); ++piece) {
+        auto& fifo = sides[piece->side];
+        const auto live = std::ranges::find_if(fifo, [&](const Slot& slot) {
+            return slot.originatingOrderId == piece->originatingOrderId && slot.fired == piece->fired;
+        });
+        if (live != fifo.end()) {
+            live->volume += piece->volume;
+            if (live->slIter != perBook.triggers.end()) live->slIter->second.volume = live->volume;
+            if (live->tpIter != perBook.triggers.end()) live->tpIter->second.volume = live->volume;
+            continue;
+        }
+        // Emptied since: rebuilt with its triggers, at its place by the order that opened it, oldest first.
+        Slot slot{
+            .slIter = perBook.triggers.end(),
+            .tpIter = perBook.triggers.end(),
+            .volume = piece->volume,
+            .originatingOrderId = piece->originatingOrderId,
+            .fired = piece->fired};
+        if (piece->stopLoss) {
+            auto entry = *piece->stopLoss;
+            entry.volume = piece->volume;
+            slot.slIter = perBook.triggers.emplace(entry.triggerPrice, std::move(entry));
+        }
+        if (piece->takeProfit) {
+            auto entry = *piece->takeProfit;
+            entry.volume = piece->volume;
+            slot.tpIter = perBook.triggers.emplace(entry.triggerPrice, std::move(entry));
+        }
+        const auto at = std::ranges::find_if(fifo, [&](const Slot& other) {
+            return other.originatingOrderId > piece->originatingOrderId;
+        });
+        fifo.insert(at, std::move(slot));
+        ++perBook.activeSlotCount;
+    }
+}
+
+//-------------------------------------------------------------------------
+
 void SLTPContainer::onOrderTrade(const OnOrderTradeContext& ctx)
 {
     if (ctx.bookId >= m_books.size()) return;
@@ -107,6 +150,19 @@ void SLTPContainer::onOrderTrade(const OnOrderTradeContext& ctx)
         auto& coveringFifo = fifoIt->second[std::to_underlying(ctx.side)];
         // Takes `remaining` off one slot: the whole slot and its triggers when it covers no more, else its volume.
         const auto drain = [&](std::list<Slot>::iterator slotIt) {
+            if (ctx.record) {
+                const bool erased = slotIt->volume <= remaining;
+                ctx.record->pieces.push_back(SLTPCoverRecord::Piece{
+                    .side = std::to_underlying(ctx.side),
+                    .originatingOrderId = slotIt->originatingOrderId,
+                    .volume = erased ? slotIt->volume : remaining,
+                    .erased = erased,
+                    .fired = slotIt->fired,
+                    .stopLoss = slotIt->slIter != perBook.triggers.end()
+                        ? std::optional{slotIt->slIter->second} : std::nullopt,
+                    .takeProfit = slotIt->tpIter != perBook.triggers.end()
+                        ? std::optional{slotIt->tpIter->second} : std::nullopt});
+            }
             if (slotIt->volume <= remaining) {
                 remaining -= slotIt->volume;
                 if (slotIt->slIter != perBook.triggers.end()) {
@@ -299,11 +355,48 @@ void SLTPContainer::removeOrder(BookId bookId, OrderID orderId)
 
 //-------------------------------------------------------------------------
 
+void SLTPContainer::removeAgent(AgentId agentId)
+{
+    for (auto& perBook : m_books) {
+        // The agent's slots hold iterators to its own triggers only, so both go together and no other agent's
+        // slot is left pointing at an erased trigger.
+        if (const auto it = perBook.openSlots.find(agentId); it != perBook.openSlots.end()) {
+            const auto slots = it->second[0].size() + it->second[1].size();
+            perBook.activeSlotCount -= std::min(slots, perBook.activeSlotCount);
+            perBook.openSlots.erase(it);
+        }
+        std::erase_if(perBook.triggers, [&](const auto& kv) { return kv.second.agentId == agentId; });
+        std::erase_if(perBook.armed, [&](const auto& entry) { return entry.agentId == agentId; });
+        std::erase_if(perBook.orderInfo, [&](const auto& kv) { return kv.second.agentId == agentId; });
+    }
+}
+
+//-------------------------------------------------------------------------
+
 void SLTPContainer::rearm(SLTPEntry entry)
 {
     if (entry.bookId >= m_books.size() || entry.volume <= 0_dec) return;
     m_books[entry.bookId].armed.push_back(std::move(entry));
 }
+
+//-------------------------------------------------------------------------
+
+namespace
+{
+
+// One close that cannot be made must not end the walk: the closes after it, and the instruction whose trade moved the
+// price, would go with it.
+void dispatchOne(const auto& dispatch, const SLTPEntry& entry, decimal_t price)
+{
+    try {
+        dispatch(entry, price);
+    } catch (const std::exception& e) {
+        fmt::println(stderr, "[WARN] SLTP close for order {} of agent {} on book {} failed: {}",
+            entry.originatingOrderId, entry.agentId, entry.bookId, e.what());
+    }
+}
+
+}  // namespace
 
 //-------------------------------------------------------------------------
 
@@ -324,7 +417,7 @@ void SLTPContainer::fireArmed(BookId bookId, decimal_t price)
             "fireArmed: {} fires again for order#{} agent#{} book={} volume={} triggerPrice={} observedPrice={}",
             entry.isSL ? "SL" : "TP", entry.originatingOrderId, entry.agentId, bookId, entry.volume,
             entry.triggerPrice, price);
-        m_dispatch(entry, price);
+        dispatchOne(m_dispatch, entry, price);
     }
 }
 
@@ -391,7 +484,7 @@ void SLTPContainer::onPriceUpdate(BookId bookId, decimal_t price)
                 entry.isSL ? "SL" : "TP",
                 entry.originatingOrderId, entry.agentId, bookId,
                 it->first, price, ascending ? "ascending" : "descending");
-            m_dispatch(entry, price);
+            dispatchOne(m_dispatch, entry, price);
             it = perBook.triggers.erase(it);
         } else {
             ++it;

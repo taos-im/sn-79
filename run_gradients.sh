@@ -463,7 +463,13 @@ pm2 set pm2-logrotate:max_size 100M >/dev/null 2>&1 || true
 pm2 set pm2-logrotate:retain 10 >/dev/null 2>&1 || true
 pm2 set pm2-logrotate:compress true >/dev/null 2>&1 || true
 
-pm2 start --name="$GRADIENT_SERVER_NAME" "$LAUNCHER"
+# A memory ceiling: past it pm2 restarts the server, which starts again from its checkpoint, before the host runs
+# short of memory and the kernel kills it or a process beside it. GRAD_MAX_MEMORY overrides it, in pm2's units.
+# The stop waits up to GRAD_KILL_TIMEOUT_MS for the server's exit, which saves its pending rows. At pm2's default of
+# 1.6 s the server's own shutdown outlasted the stop, pm2 killed it and left it errored instead of starting it again.
+# The page size, which bounds the pending rows, is set with GENTRX_GRAD_EXTRA_ARGS="--max-pending-rows-per-book N".
+pm2 start --name="$GRADIENT_SERVER_NAME" --max-memory-restart "${GRAD_MAX_MEMORY:-18G}" \
+    --kill-timeout "${GRAD_KILL_TIMEOUT_MS:-60000}" "$LAUNCHER"
 pm2 save
 echo ""
 echo " ✓  Gradient server started (pm2: $GRADIENT_SERVER_NAME)"

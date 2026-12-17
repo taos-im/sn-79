@@ -21,7 +21,7 @@ from taos.im.utils.compress import compress, decompress, read_reply
 
 FinanceNotice = Annotated[
     Union[SimulationStartEvent | LimitOrderPlacementEvent | MarketOrderPlacementEvent | ReplaceRejectionEvent | OrderCancellationsEvent | ClosePositionsEvent | TradeEvent | ResetAgentsEvent | SimulationEndEvent
-          | InstructionDroppedEvent],
+          | InstructionDroppedEvent | UnbackedCancelEvent | SLTPCloseRefusedEvent],
     Field(discriminator="y")
 ]
 
@@ -355,45 +355,50 @@ class MarketSimulationStateUpdate(SimulationStateUpdate):
             decompressed = decompress(self.compressed, self.compression_engine, self.version)
             bt.logging.trace(f"Decompressed state update ({time.time() - start:.4f}s)")
             self.compressed = None
-
-            if not lazy:
-                sstart = time.time()
-                self.books = decompressed['books']
-                bt.logging.trace(f"Populated books ({time.time() - sstart:.4f}s)")
-
-                sstart = time.time()
-                self.accounts = decompressed['accounts']
-                bt.logging.trace(f"Populated accounts ({time.time() - sstart:.4f}s)")
-            else:
-                sstart = time.time()
-                object.__setattr__(self, "books", LazyBooks(decompressed.get("books", {})))
-                bt.logging.trace(f"Prepared books [Lazy] ({time.time() - sstart:.4f}s)")
-
-                sstart = time.time()
-                object.__setattr__(
-                    self,
-                    "accounts",
-                    LazyAccounts(decompressed.get("accounts", {}))
-                )
-                bt.logging.trace(f"Prepared accounts [Lazy] ({time.time() - sstart:.4f}s)")
-
-            sstart = time.time()
-            self.notices = parse_notices(decompressed['notices'])
-            bt.logging.trace(f"Populated notices ({time.time() - sstart:.4f}s)")
-
-            sstart = time.time()
-            self.config = decompressed['config']
-            bt.logging.trace(f"Populated config ({time.time() - sstart:.4f}s)")
-
-            sstart = time.time()
-            self.response = decompressed['response']
-            bt.logging.trace(f"Populated response ({time.time() - sstart:.4f}s)")
-
+            self.populate(decompressed, lazy)
             bt.logging.trace(f"Parsed state update ({time.time() - start:.4f}s)")
             return self
         except Exception as ex:
             bt.logging.error(f"Failed to decompress {self.name} synapse data! {ex}\n{traceback.format_exc()}")
             return None
+
+    def populate(self, decompressed: dict, lazy=False):
+        """Fill the state fields from a decoded state ({"books", "accounts", "notices", "config", "response"}). The JSON
+        route's decompress() and the binary route (taos.im.protocol.wire) both end here, so an agent gets the same
+        objects from either."""
+        if not lazy:
+            sstart = time.time()
+            self.books = decompressed['books']
+            bt.logging.trace(f"Populated books ({time.time() - sstart:.4f}s)")
+
+            sstart = time.time()
+            self.accounts = decompressed['accounts']
+            bt.logging.trace(f"Populated accounts ({time.time() - sstart:.4f}s)")
+        else:
+            sstart = time.time()
+            object.__setattr__(self, "books", LazyBooks(decompressed.get("books", {})))
+            bt.logging.trace(f"Prepared books [Lazy] ({time.time() - sstart:.4f}s)")
+
+            sstart = time.time()
+            object.__setattr__(
+                self,
+                "accounts",
+                LazyAccounts(decompressed.get("accounts", {}))
+            )
+            bt.logging.trace(f"Prepared accounts [Lazy] ({time.time() - sstart:.4f}s)")
+
+        sstart = time.time()
+        self.notices = parse_notices(decompressed['notices'])
+        bt.logging.trace(f"Populated notices ({time.time() - sstart:.4f}s)")
+
+        sstart = time.time()
+        self.config = decompressed['config']
+        bt.logging.trace(f"Populated config ({time.time() - sstart:.4f}s)")
+
+        sstart = time.time()
+        self.response = decompressed['response']
+        bt.logging.trace(f"Populated response ({time.time() - sstart:.4f}s)")
+        return self
 
     def decompress_reply(self, *, version: int, max_bytes: int, max_instructions: int) -> str | None:
         """Read a miner's reply under the bounds of utils.compress.read_reply; None when read, else the reason."""

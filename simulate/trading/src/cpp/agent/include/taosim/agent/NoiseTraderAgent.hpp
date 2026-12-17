@@ -31,6 +31,8 @@ public:
     explicit NoiseTraderAgent(Simulation* simulation) noexcept;
 
     [[nodiscard]] auto&& state(this auto&& self) noexcept { return self.m_state; }
+    // The price the next wakeup prices from when its book has no best bid.
+    [[nodiscard]] double price() const noexcept { return m_price; }
     
     virtual void configure(const pugi::xml_node& node) override;
     virtual void receiveMessage(Message::Ptr msg) override;
@@ -97,7 +99,7 @@ private:
     double m_volumeConst;
     double m_balanceCoef;
     double m_feeReserveFrac;
-    double m_price;
+    double m_price{};
     Timestamp m_tau;
     double m_sigma;
     double m_mWeight;

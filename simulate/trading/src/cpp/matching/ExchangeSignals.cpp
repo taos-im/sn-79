@@ -35,20 +35,26 @@ void announceOnce(std::string_view what)
 ExchangeSignals::ExchangeSignals() noexcept
 {
     instructionLog.connect([this](InstructionLogContext item) {
-        L3({ .item = item, .id = eventCounter++ });
+        const auto late = lateStateOf(item.agentId);
+        L3({.item = item, .id = eventCounter++, .lateState = late});
     });
     orderLog.connect([this](OrderWithLogContext item) {
         [[maybe_unused]] static const bool once =
             [] { announceOnce("orderLog -> L3 relay"); return true; }();
-        L3({.item = item, .id = eventCounter++});
+        ++publishedEvents;
+        const auto late = lateStateOf(item.logContext->agentId);
+        L3({.item = item, .id = eventCounter++, .lateState = late});
     });
     tradeLog.connect([this](TradeWithLogContext item) {
         [[maybe_unused]] static const bool once =
             [] { announceOnce("tradeLog -> L3 relay"); return true; }();
+        ++publishedEvents;
         L3({.item = item, .id = eventCounter++});
     });
     cancelLog.connect([this](CancellationWithLogContext item) {
-        L3({.item = item, .id = eventCounter++});
+        ++publishedEvents;
+        const auto late = lateStateOf(item.logContext->agentId);
+        L3({.item = item, .id = eventCounter++, .lateState = late});
     });
     resetLog.connect([this](AgentResetLogContext item) {
         L3({.item = item, .id = eventCounter++});

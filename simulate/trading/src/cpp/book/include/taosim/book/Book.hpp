@@ -86,7 +86,7 @@ public:
         OrderID orderId, OrderClientContext ctx, Args&&... args);
 
     template<typename... Args>
-    void logTrade(Args&&... args);
+    Trade::Ptr logTrade(Args&&... args);
 
     // How an order left the book, kept for the most recent departures so a late cancel can say which.
     enum class Departure : uint8_t
@@ -113,6 +113,9 @@ public:
     [[nodiscard]] CancelOutcome tryCancelOrder(
         OrderID orderId, std::optional<taosim::decimal_t> volumeToCancel = {});
     [[nodiscard]] std::optional<Departure> departure(OrderID orderId) const noexcept;
+    // Who owned an order that left the book, kept as long as how it left: a cancel naming another agent's order is
+    // answered as not found, never with how that order ended.
+    [[nodiscard]] std::optional<AgentId> departedOwner(OrderID orderId) const noexcept;
     // Restore un-executed volume onto a still-resting order (partial-fill reconciliation).
     // Updates BOTH the order and its price-level aggregate (by the order's totalVolume change) so
     // the L2 level stays consistent (a raw setVolume would desync the level and later underflow
@@ -129,6 +132,9 @@ public:
         const Order::Ptr& order,
         AgentId agentId);
     void clearFilledOrders() noexcept;
+    // The same for one agent's orders only, ahead of the next clear: an agent leaving the venue leaves no order whose
+    // later departure would read an account it no longer holds. Returns how many it removed.
+    size_t clearFilledOrdersOf(AgentId agentId) noexcept;
 
     // WHAT AN ORDER WAS AFTER IT LEFT THE BOOK. Unregistering drops the order and its client context
     // together, yet the exchange can still owe a fully matched order a remainder when the chain fills
@@ -138,8 +144,15 @@ public:
     {
         LimitOrder::Ptr order;
         OrderClientContext ctx;
+        // The retention clock's block at its departure.
+        uint64_t at{};
     };
-    void retainUnregisteredOrders(size_t capacity) noexcept { m_unregisteredCapacity = capacity; }
+    // A departed order is kept `horizon` blocks of the retention clock past its departure, and never beyond `ceiling`
+    // of them: a remainder continuing it needs its stop, its take-profit and its settle flag.
+    void retainUnregisteredOrders(uint64_t clock, uint64_t horizon, size_t ceiling) noexcept;
+    // A departed order carried through a checkpoint.
+    void restoreUnregisteredOrder(OrderID orderId, UnregisteredOrder departed);
+    [[nodiscard]] const std::deque<OrderID>& unregisteredQueue() const noexcept { return m_unregisteredQueue; }
     [[nodiscard]] const UnregisteredOrder* unregisteredOrder(OrderID orderId) const noexcept;
 
     void printCSV(uint32_t depth) const;
@@ -217,7 +230,13 @@ private:
     std::map<OrderID, UnregisteredOrder> m_unregistered;
     std::deque<OrderID> m_unregisteredQueue;
     size_t m_unregisteredCapacity{0};
-    std::unordered_map<OrderID, Departure> m_departures;
+    uint64_t m_unregisteredClock{};
+    struct DepartureRecord
+    {
+        Departure cause;
+        std::optional<AgentId> owner;
+    };
+    std::unordered_map<OrderID, DepartureRecord> m_departures;
     std::deque<OrderID> m_departureQueue;
     static constexpr size_t s_departureCapacity{1u << 16};
     taosim::book::OrderContainer m_buyQueue;
@@ -286,14 +305,18 @@ LimitOrder::Ptr Book::placeLimitOrderImpl(OrderID orderId, OrderClientContext cl
 //-------------------------------------------------------------------------
 
 template<typename... Args>
-void Book::logTrade(Args&&... args)
+Trade::Ptr Book::logTrade(Args&&... args)
 {
     static_assert(std::constructible_from<Trade, TradeID, Args...>);
     // Assigned through the one shared entry point, so pool fills and matched fills
     // cannot drift into separate id spaces. A book always has a counter here.
     const auto trade = Trade::create(
         assignTradeId(m_tradeIdCounter).value(), std::forward<Args>(args)...);
+    if (Trade::packRemaining) {
+        trade->m_remaining = std::make_shared<Trade::Remaining>();  // filled by the caller once the fill has settled
+    }
     m_signals.trade(trade, m_id);
+    return trade;
 }
 
 //-------------------------------------------------------------------------

@@ -10,9 +10,12 @@ round), so its delta is the union of those states' entries, each read from the p
 The service applies a delta only on top of the push it names as its base, in the same epoch (a random id drawn when
 the validator starts), and says so: X-Accounts-Applied names the seq of a push it applied, and an answer of
 {"accounts": "full_needed"} names one it could not. A service from before deltas sends neither and would read a delta
-as the whole set, so a push is full until the service has applied one; it is full again after any push the service
-did not apply (a non-200 included), every RESYNC_EVERY pushes, after the validator asks the engine for every account,
-and after a state that listed every account.
+as the whole set, so a push is full until the service has applied one. A delta's base is the last push the service
+applied: a delta it refused outright (a full queue's 503, or no answer) left it there, so the next push is a delta on
+that same base carrying the refused one's entries too, where a full push would cost the most exactly when the service
+is behind. A push is full again after a 200 that applied nothing (full_needed), after a full push that was not
+applied, every RESYNC_EVERY pushes, after the validator asks the engine for every account, and after a state that
+listed every account.
 
 Pushes go out in order, each after the one before it has been answered (PushOrder): two pushes in flight at once could
 reach the service out of order and break every chain after. A push whose turn comes after waiting, with MAX_WAITING
@@ -53,8 +56,13 @@ class AccountsChain:
         self._seq = 0
         self._since_full = 0
         self._pending_seq = None
+        self._pending_full = False
+        self._pending_keys = set()
+        self._pending_uids = None
+        self._pending_reasons = {}
+        self._carried_reasons = {}
         self._book_fees = {}
-        self._known_uids = None
+        self._applied_uids = None
 
     def note_state(self, raw_accounts, dirty_only: bool, book_fees=None) -> None:
         """A state's entries as the engine sent them, before the kept copy fills the rest: under dirtyAccountsOnly
@@ -94,11 +102,15 @@ class AccountsChain:
             seq = self._seq + 1
             self._seq = seq
             self._pending_seq = seq
-            full = (self._force_full or not self._confirmed or self._last_applied != seq - 1
+            full = (self._force_full or not self._confirmed or self._last_applied is None
                     or self._since_full + 1 >= self.resync_every)
             uids = set(full_accounts or {})
             headers = {"X-Accounts-Epoch": self.epoch, "X-Accounts-Seq": str(seq)}
             fields = {"accounts_epoch": self.epoch, "accounts_seq": seq}
+            self._pending_full = full
+            self._pending_keys = keys
+            self._pending_uids = uids
+            self._pending_reasons = {}
             if full:
                 self._force_full = False
                 self._since_full = 0
@@ -111,25 +123,44 @@ class AccountsChain:
                     entry = (full_accounts.get(uid) or {}).get(book)
                     if entry is not None:
                         delta.setdefault(uid, {})[book] = entry
-                gone = sorted((self._known_uids or set()) - uids)
-                removed = [{"uid": u, "reason": "deregistered" if u in set(deregistered) else "absent"} for u in gone]
-                fields.update(accounts_mode="delta", accounts=delta, accounts_base=seq - 1,
+                dereg = set(deregistered)
+                for u in sorted((self._applied_uids or set()) - uids):
+                    went = "deregistered" if u in dereg else self._carried_reasons.get(u, "absent")
+                    self._pending_reasons[u] = went
+                removed = [{"uid": u, "reason": went} for u, went in self._pending_reasons.items()]
+                base = self._last_applied
+                fields.update(accounts_mode="delta", accounts=delta, accounts_base=base,
                               book_fees=self._book_fees, accounts_removed=removed)
                 headers["X-Accounts-Mode"] = "delta"
-                headers["X-Accounts-Base"] = str(seq - 1)
-            self._known_uids = uids
+                headers["X-Accounts-Base"] = str(base)
             return fields, {k: headers[k] for k in ("X-Accounts-Mode", "X-Accounts-Epoch", "X-Accounts-Seq",
                                                     "X-Accounts-Base") if k in headers}
 
     def record(self, status, headers, body) -> None:
-        """The service's answer to the push just sent: applied only with a 200, no full_needed and its seq named."""
+        """The service's answer to the push just sent: applied only with a 200, no full_needed and its seq named.
+        A delta refused outright (a non-200, or no answer) left the service on the last applied push, so its entries
+        and the agents it named gone go to the next push, a delta on that same base. A 200 that applied nothing
+        (full_needed, or no seq named) is the service's own word that a delta will not do, and a full push was full
+        for a reason that still holds: either way the next push is full."""
         with self._lock:
+            if self._pending_seq is None:
+                return
             named = {str(k).lower(): v for k, v in (headers or {}).items()}.get("x-accounts-applied")
             applied = (status == 200 and (body or {}).get("accounts") != "full_needed"
-                       and self._pending_seq is not None and named == str(self._pending_seq))
+                       and named == str(self._pending_seq))
             if applied:
                 self._last_applied = self._pending_seq
                 self._confirmed = True
+                self._applied_uids = self._pending_uids
+                self._carried_reasons = {}
+            elif status == 200 or self._pending_full:
+                self._force_full = True
+            else:
+                self._carried |= self._pending_keys
+                self._carried_reasons.update(self._pending_reasons)
+            self._pending_seq = None
+            self._pending_keys = set()
+            self._pending_reasons = {}
 
 
 class PushOrder:

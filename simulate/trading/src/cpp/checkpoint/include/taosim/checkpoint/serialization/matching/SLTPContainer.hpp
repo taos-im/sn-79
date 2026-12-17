@@ -52,6 +52,7 @@ struct convert<taosim::matching::SLTPEntry>
             else if (key == "baseSl")             v.baseSl = val.as<taosim::decimal_t>();
             else if (key == "baseTp")             v.baseTp = val.as<taosim::decimal_t>();
             else if (key == "isSL")               v.isSL = val.as<bool>();
+            else if (key == "bandTold")           v.bandTold = val.as<bool>();
         }
         return o;
     }
@@ -64,7 +65,7 @@ struct pack<taosim::matching::SLTPEntry>
     msgpack::packer<Stream>& operator()(
         msgpack::packer<Stream>& o, const taosim::matching::SLTPEntry& v) const
     {
-        o.pack_map(15);
+        o.pack_map(16);
         o.pack("originatingOrderId"); o.pack(v.originatingOrderId);
         o.pack("clientCtx");          o.pack(v.clientCtx);
         o.pack("agentId");            o.pack(v.agentId);
@@ -80,6 +81,7 @@ struct pack<taosim::matching::SLTPEntry>
         o.pack("baseSl");             o.pack(v.baseSl);
         o.pack("baseTp");             o.pack(v.baseTp);
         o.pack("isSL");               o.pack(v.isSL);
+        o.pack("bandTold");           o.pack(v.bandTold);
         return o;
     }
 };
@@ -181,6 +183,13 @@ struct convert<taosim::matching::SLTPPerBook>
             }
             else if (key == "openSlots") {
                 openSlotsObj = &val;
+            }
+            else if (key == "armed") {
+                // The closes a price band cut, waiting to fire again; a checkpoint written without them has none.
+                if (val.type != msgpack::type::ARRAY) throw taosim::serialization::MsgPackError{};
+                for (const auto& entry : val.via.array) {
+                    v.armed.push_back(entry.as<taosim::matching::SLTPEntry>());
+                }
             }
         }
 
@@ -287,7 +296,13 @@ struct pack<taosim::matching::SLTPPerBook>
     msgpack::packer<Stream>& operator()(
         msgpack::packer<Stream>& o, const taosim::matching::SLTPPerBook& v) const
     {
-        o.pack_map(5);
+        o.pack_map(6);
+
+        o.pack("armed");
+        o.pack_array(v.armed.size());
+        for (const auto& entry : v.armed) {
+            o.pack(entry);
+        }
 
         o.pack("triggers");
         o.pack_array(v.triggers.size());

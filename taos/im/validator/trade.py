@@ -1890,14 +1890,15 @@ def begin_class_handover(self, book_changes, start_ts, span):
 def note_young_books(self, book_changes, start_ts, span):
     """At a run boundary that changes the layout: when each book that starts empty (added, or its class's market
     changed) started, so the skill bar counts it by the part of one lookback it has existed for
-    (reward.books_with_history). Books noted at an earlier boundary follow the change map with their start, and are
-    forgotten once a lookback old."""
+    (reward.books_with_history). Books noted at an earlier boundary of the same run follow the change map with their
+    start, and are forgotten once a lookback old. A boundary whose clock has not moved past their start is the next
+    run's, whose clock starts again: those books have existed for a whole run and are not young any more."""
     prev = getattr(self, "_debeta_young_books", None) or {}
     dest = book_changes.get("dest")
     since = {}
     for b, t in (prev.get("since") or {}).items():
         nb = dest.get(b) if dest is not None else b
-        if nb is not None and int(start_ts) - int(t) < int(span):
+        if nb is not None and 0 < int(start_ts) - int(t) < int(span):
             since[int(nb)] = int(t)
     for b, d in (book_changes.get("books") or {}).items():
         if d in ("new", "clear"):
@@ -2020,6 +2021,34 @@ def seam_nudge(hists_2level, hists_1level, seam_ts):
                 tsd[seam_ts - 1] = tsd.get(seam_ts - 1, 0.0) + tsd.pop(seam_ts)
 
 
+
+def _shift_inventory_history(self, old_ts, new_ts, effective_max_uids):
+    """The run change on the inventory history: each uid's last three entries onto the new clock."""
+    shifted_inventory = {}
+    for uid in range(effective_max_uids):
+        if uid in self.inventory_history and self.inventory_history[uid]:
+            hist = self.inventory_history[uid]
+            if len(hist) > 3:
+                timestamps_to_keep = sorted(hist.keys())[-3:]
+                hist = {ts: hist[ts] for ts in timestamps_to_keep}
+            shifted_inventory[uid] = {}
+            for prev_time, values in hist.items():
+                shifted_inventory[uid][new_ts - (old_ts - prev_time)] = values
+    self.inventory_history = {
+        uid: shifted_inventory.get(uid, {}) for uid in range(effective_max_uids)
+    }
+
+
+def _shift_leg_hists(self, old_ts, new_ts, threshold):
+    """The run change on the per-entry legs' windowed histories (at-best, best size, the conjunction and its farm
+    reference), each with its running sum."""
+    if hasattr(self, 'debeta_at_best_hist'):
+        shift_hist_2level(self.debeta_at_best_hist, self.debeta_at_best, old_ts, new_ts, threshold)
+        shift_hist_2level(self.debeta_best_size_hist, self.debeta_best_size, old_ts, new_ts, threshold)
+    if hasattr(self, 'debeta_conj_hist'):
+        shift_hist_2level(self.debeta_conj_hist, self.debeta_conj, old_ts, new_ts, threshold)
+        shift_hist_1level(self.debeta_conj_farm_hist, self.debeta_conj_farm, old_ts, new_ts, threshold)
+
 def shift_simulation_histories(
     self, old_ts: int, new_ts: int, *,
     book_count: int, volume_decimals: int, lookback: int,
@@ -2139,19 +2168,7 @@ def shift_simulation_histories(
                 sums[uid][bookId] = round(sums[uid][bookId], volume_decimals)
 
     _log("Shifting inventory history timestamps...")
-    shifted_inventory = {}
-    for uid in range(effective_max_uids):
-        if uid in self.inventory_history and self.inventory_history[uid]:
-            hist = self.inventory_history[uid]
-            if len(hist) > 3:
-                timestamps_to_keep = sorted(hist.keys())[-3:]
-                hist = {ts: hist[ts] for ts in timestamps_to_keep}
-            shifted_inventory[uid] = {}
-            for prev_time, values in hist.items():
-                shifted_inventory[uid][new_ts - (old_ts - prev_time)] = values
-    self.inventory_history = {
-        uid: shifted_inventory.get(uid, {}) for uid in range(effective_max_uids)
-    }
+    _shift_inventory_history(self, old_ts, new_ts, effective_max_uids)
 
     _log("Shifting realized P&L history timestamps...")
     shifted_pnl_history = {}
@@ -2267,11 +2284,7 @@ def shift_simulation_histories(
         if hasattr(self, 'debeta_at_best_hist'):
             shift_hist_2level(self.debeta_maker_buy_notional_hist, self.debeta_maker_buy_notional, old_ts, new_ts, new_threshold)
             shift_hist_2level(self.debeta_maker_sell_notional_hist, self.debeta_maker_sell_notional, old_ts, new_ts, new_threshold)
-            shift_hist_2level(self.debeta_at_best_hist, self.debeta_at_best, old_ts, new_ts, new_threshold)
-            shift_hist_2level(self.debeta_best_size_hist, self.debeta_best_size, old_ts, new_ts, new_threshold)
-        if hasattr(self, 'debeta_conj_hist'):
-            shift_hist_2level(self.debeta_conj_hist, self.debeta_conj, old_ts, new_ts, new_threshold)
-            shift_hist_1level(self.debeta_conj_farm_hist, self.debeta_conj_farm, old_ts, new_ts, new_threshold)
+        _shift_leg_hists(self, old_ts, new_ts, new_threshold)
         # The seam (0.6.8): the run change on the new clock, so the finalizer strips each run on its own
         # (debeta.book_alphas_split); an old entry landing exactly on it is moved just before it.
         self.debeta_seam_ts = new_ts
@@ -2328,6 +2341,34 @@ def shift_simulation_histories(
     if isinstance(getattr(self, 'initial_balances_published', None), dict):
         self.initial_balances_published = {uid: False for uid in range(effective_max_uids)}
 
+
+
+def shift_kept_legs(kept: dict, old_ts, new_ts, *, lookback, effective_max_uids, book_changes=None) -> dict:
+    """The run change on the per-entry legs a scoring service holds aside across a re-INIT (LEGS_OWN, by name): the
+    part of shift_simulation_histories that reaches them, a layout change's book map included, so they go back in where
+    main's own copies went. A run change that reaches the service between a re-INIT and its INIT finds no state to
+    shift; without this the legs went back in on the previous run's clock and book ids, and every windowed sum of them
+    counted the previous run's last window until a restart's load guard moved it."""
+    class _Legs:
+        pass
+
+    holder = _Legs()
+    for name, value in kept.items():
+        setattr(holder, name, value)
+    if book_changes:
+        _bk = book_changes.get("books", {}) or {}
+        if "dest" in book_changes:
+            from taos.im.validator.book_layout import rekey_books
+            rekey_books(holder, book_changes["dest"], book_changes.get("class_sources"),
+                        book_changes.get("classes") or (), keep_unmapped=False)
+        else:
+            strip_books_at_boundary(holder, {b for b, d in _bk.items() if d in ("clear", "drop")},
+                                    list(book_changes.get("classes", []) or []))
+    if isinstance(getattr(holder, "inventory_history", None), dict):
+        _shift_inventory_history(holder, old_ts, new_ts, effective_max_uids)
+    _shift_leg_hists(holder, old_ts, new_ts, new_ts - lookback)
+    holder.legs_clock = {}
+    return {name: getattr(holder, name) for name in (*kept, "legs_clock")}
 
 def rebase_entries_beyond_clock(self, now: int, *, lookback: int, log=None, inventory_correction=None) -> int:
     """Repair a state whose histories carry timestamps ahead of the clock.
@@ -2521,13 +2562,60 @@ def missed_run_change(previous_ts, incoming_ts, *, fresh_threshold) -> bool:
     return incoming_ts < previous_ts and incoming_ts <= int(fresh_threshold)
 
 
+def stamps_ahead_of_clock(self) -> dict:
+    """How far the furthest stamp in any history sits ahead of the clock, and in which history: every structure
+    whose innermost dicts are keyed by stamps (the guard's own test, an int above 1e11), the per-entry legs among
+    them, read in full (about a tenth of a second on a 384-book state). The scoring service reads its replica with
+    each score and ships the reading with it (history_clock_health)."""
+    now = int(getattr(self, "simulation_timestamp", 0) or 0)
+    best, where = now, ""
+    for name, value in vars(self).items():
+        if not isinstance(value, dict):
+            continue
+        stack = [value]
+        while stack:
+            d = stack.pop()
+            if not d:
+                continue
+            first = next(iter(d))
+            if isinstance(first, int) and not isinstance(first, bool) and first > 10**11:
+                try:
+                    top = max(d)
+                except TypeError:
+                    top = max(k for k in d if isinstance(k, int))
+                if top > best:
+                    best, where = top, name
+            else:
+                stack.extend(v for v in d.values() if isinstance(v, dict))
+    return {"ahead_ns": int(best - now), "history": where}
+
+
+def note_service_clock(self, reading, log=None) -> None:
+    """Main keeps the scoring service's reading of its histories (stamps_ahead_of_clock) for the gauge, and logs it
+    when it turns, not at every score: the first stamp ahead, a different history, and the return to the clock."""
+    if not isinstance(reading, dict):
+        return
+    previous = getattr(self, "service_clock", None) or {}
+    self.service_clock = reading
+    if log is None:
+        return
+    ahead, was = int(reading.get("ahead_ns") or 0), int(previous.get("ahead_ns") or 0)
+    if ahead > 0 and (was <= 0 or reading.get("history") != previous.get("history")):
+        log(f"[SCORING-PROC] HISTORIES AHEAD OF THE CLOCK in the scoring service: {reading.get('history')} holds a "
+            f"stamp {ahead / 1e9:.0f} s ahead (a run change its replica did not apply)")
+    elif ahead <= 0 < was:
+        log("[SCORING-PROC] the scoring service's histories are back on the clock")
+
+
 def history_clock_health(self) -> dict:
-    """What a dashboard needs to see a run change that was not applied: how far the furthest de-beta stamp sits
-    ahead of the clock (0 when clean; every book's history carries the same stamps, so the per-book inventory
-    history is the sentinel), and the counters of the two repairs. A resume to an engine checkpoint is counted
-    apart: reloaded from the validator's snapshot there, or re-opened without one (the replayed stretch then counts
-    twice in every window and the positions held at the checkpoint are reset). The last two count the states handed
-    twice and the states never seen (note_state_order)."""
+    """What a dashboard needs to see a run change that was not applied: how far the furthest stamp sits ahead of
+    the clock (0 when clean), and the counters of the two repairs. Main reads its per-book inventory history, which
+    every run change shifts with the rest of main's; the scoring service, which alone runs the per-entry legs and puts
+    them back after a re-INIT, reads every history of its replica and ships the reading with its scores, and while it
+    runs the gauge is the larger of the two. A resume to an engine checkpoint is counted apart: reloaded from the
+    validator's snapshot there, or re-opened without one (the replayed stretch then counts twice in every window and
+    the positions held at the checkpoint are reset). The last two count the states handed twice and the states never
+    seen (note_state_order)."""
     now = int(getattr(self, "simulation_timestamp", 0) or 0)
     ahead = 0
     for tsd in (getattr(self, "debeta_invn_hist", None) or {}).values():
@@ -2535,6 +2623,9 @@ def history_clock_health(self) -> dict:
             gap = max(tsd) - now
             if gap > ahead:
                 ahead = gap
+    if getattr(self, "_scoring_shadow", None) is not None:
+        shipped = getattr(self, "service_clock", None) or {}
+        ahead = max(ahead, int(shipped.get("ahead_ns") or 0))
     return {
         "history_stamp_ahead_ns": int(ahead),
         "run_changes_recovered": int(getattr(self, "_run_changes_recovered", 0) or 0),

@@ -103,6 +103,13 @@ void orderTail(fmt::memory_buffer& out, const Order& order)
     );
 }
 
+// The line's end: the state a late answer was computed on when the record is one of its own, then the event id.
+void closeRecord(fmt::memory_buffer& out, std::optional<Timestamp> lateState, uint64_t eventId)
+{
+    if (lateState) fmt::format_to(fmt::appender{out}, R"(,"late":{})", *lateState);
+    fmt::format_to(fmt::appender{out}, R"(,"k":{}}})", eventId);
+}
+
 }  // namespace
 
 //-------------------------------------------------------------------------
@@ -111,7 +118,8 @@ void formatItem(
     fmt::memory_buffer& out,
     const OrderWithLogContext& item,
     BookId bookIdCanon,
-    uint64_t eventId)
+    uint64_t eventId,
+    std::optional<Timestamp> lateState)
 {
     fmt::format_to(fmt::appender{out}, R"({{"o":{{)");
     orderBody(out, *item.order);
@@ -126,9 +134,10 @@ void formatItem(
     orderTail(out, *item.order);
     fmt::format_to(
         fmt::appender{out},
-        R"(}},"g":{{"a":{},"b":{}}},"k":{}}})",
-        item.logContext->agentId, bookIdCanon, eventId
+        R"(}},"g":{{"a":{},"b":{}}})",
+        item.logContext->agentId, bookIdCanon
     );
+    closeRecord(out, lateState, eventId);
 }
 
 //-------------------------------------------------------------------------
@@ -137,14 +146,16 @@ void formatItem(
     fmt::memory_buffer& out,
     const CancellationWithLogContext& item,
     BookId bookIdCanon,
-    uint64_t eventId)
+    uint64_t eventId,
+    std::optional<Timestamp> lateState)
 {
     fmt::format_to(
         fmt::appender{out},
-        R"({{"c":{{"e":"cancel","i":{},"v":{}}},"g":{{"a":{},"b":{},"j":{}}},"k":{}}})",
+        R"({{"c":{{"e":"cancel","i":{},"v":{}}},"g":{{"a":{},"b":{},"j":{}}})",
         item.cancellation.id, Json{item.cancellation.volume},
-        item.logContext->agentId, bookIdCanon, item.logContext->timestamp, eventId
+        item.logContext->agentId, bookIdCanon, item.logContext->timestamp
     );
+    closeRecord(out, lateState, eventId);
 }
 
 //-------------------------------------------------------------------------
@@ -193,7 +204,8 @@ void formatItem(
 //-------------------------------------------------------------------------
 
 void formatItem(
-    fmt::memory_buffer& out, const taosim::InstructionLogContext& item, uint64_t eventId)
+    fmt::memory_buffer& out, const taosim::InstructionLogContext& item, uint64_t eventId,
+    std::optional<Timestamp> lateState)
 {
     fmt::format_to(fmt::appender{out}, R"({{"in":{{)");
     std::visit(
@@ -223,11 +235,8 @@ void formatItem(
         },
         item.payload
     );
-    fmt::format_to(
-        fmt::appender{out},
-        R"(}},"a":{},"i":{},"k":{}}})",
-        item.agentId, item.orderId, eventId
-    );
+    fmt::format_to(fmt::appender{out}, R"(}},"a":{},"i":{})", item.agentId, item.orderId);
+    closeRecord(out, lateState, eventId);
 }
 
 //-------------------------------------------------------------------------

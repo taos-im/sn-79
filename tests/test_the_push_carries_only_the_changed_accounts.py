@@ -5,10 +5,11 @@ The engine sends a state only the (agent, book) entries that changed (dirtyAccou
 from its kept copy. A push covers every state since the one before it, so a delta is the union of those states'
 entries, each read from the push's own full accounts. A push is full at the start, until the service answers that it
 applied one (X-Accounts-Applied: an older service never sends it and would read a delta as the whole set), after a
-push the service did not apply (a non-200, or full_needed), every RESYNC_EVERY pushes, after the validator asks the
-engine for every account, and after a state that listed every account. Pushes go out in order, each after the one
-before it has been answered; one whose turn comes with more than MAX_WAITING others behind it sends no accounts and
-hands its entries to the next. Off unless the push_deltas lever is named on: the push is then today's."""
+200 that applied nothing (full_needed), after a full push that was not applied, every RESYNC_EVERY pushes, after the
+validator asks the engine for every account, and after a state that listed every account. A delta refused outright (a
+503, or no answer) is followed by a delta on the last applied push, its entries carried. Pushes go out in order, each
+after the one before it has been answered; one whose turn comes with more than MAX_WAITING others behind it sends no
+accounts and hands its entries to the next. Off unless the push_deltas lever is named on: the push is then today's."""
 import asyncio
 
 import pytest
@@ -62,16 +63,86 @@ def test_without_the_services_word_every_push_stays_full():
     assert fields["accounts_mode"] == "full"
 
 
-@pytest.mark.parametrize("status, body", [(503, {}), (200, {"accounts": "full_needed"})])
-def test_a_push_the_service_did_not_apply_is_followed_by_a_full_one(status, body):
+def _refused_delta(chain, key, status=503, now=FULL, deregistered=()):
+    if key is not None:
+        chain.note_state(_acc(key), dirty_only=True, book_fees={})
+    fields, _ = chain.decide(chain.take_keys(), now, deregistered)
+    assert fields["accounts_mode"] == "delta"
+    chain.record(status, {}, {})
+    return fields
+
+
+@pytest.mark.parametrize("body", [{"accounts": "full_needed"}, {}])
+def test_a_push_answered_200_but_not_applied_is_followed_by_a_full_one(body):
+    """full_needed is the service saying its chain cannot take a delta; a 200 that names no applied seq says no less."""
     chain = dp.AccountsChain(epoch="e1")
     fields, _ = chain.decide(chain.take_keys(), FULL)
     _applied(chain, fields)
     chain.note_state(_acc((1, 0)), dirty_only=True, book_fees={})
     fields, _ = chain.decide(chain.take_keys(), FULL)
-    chain.record(status, {}, body)
+    chain.record(200, {}, body)
     fields, _ = chain.decide(chain.take_keys(), FULL)
     assert fields["accounts_mode"] == "full" and fields["accounts_seq"] == 3
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_a_delta_the_service_refused_is_followed_by_a_delta_on_the_last_applied_push(status):
+    """A refused delta (a full queue's 503, or no answer at all) leaves the service where the last applied push left it,
+    so the next push is a delta on that push, carrying the refused delta's entries beside its own, not a full one."""
+    chain = dp.AccountsChain(epoch="e1")
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    _applied(chain, fields)
+    _refused_delta(chain, (1, 0), status)
+    chain.note_state(_acc((2, 1)), dirty_only=True, book_fees={})
+    fields, headers = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_mode"] == "delta" and fields["accounts_seq"] == 3 and fields["accounts_base"] == 1
+    assert headers["X-Accounts-Base"] == "1"
+    assert fields["accounts"] == {1: {0: FULL[1][0]}, 2: {1: FULL[2][1]}}
+
+
+def test_refusals_in_a_row_keep_the_base_and_gather_their_entries():
+    chain = dp.AccountsChain(epoch="e1")
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    _applied(chain, fields)
+    _refused_delta(chain, (1, 0))
+    _refused_delta(chain, (2, 1), status=None)
+    chain.note_state(_acc((3, 0)), dirty_only=True, book_fees={})
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_seq"] == 4 and fields["accounts_base"] == 1
+    assert fields["accounts"] == {1: {0: FULL[1][0]}, 2: {1: FULL[2][1]}, 3: {0: FULL[3][0]}}
+    _applied(chain, fields)
+    chain.note_state(_acc((1, 1)), dirty_only=True, book_fees={})
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_base"] == 4 and fields["accounts"] == {1: {1: FULL[1][1]}}, "applied: the gathered go"
+
+
+def test_a_refused_full_push_is_followed_by_a_full_one():
+    """A full push is full for a reason (the start, a resync, every account asked for); refused, the reason stands."""
+    chain = dp.AccountsChain(epoch="e1")
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    _applied(chain, fields)
+    chain.ask_full()
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_mode"] == "full"
+    chain.record(503, {}, {})
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_mode"] == "full" and fields["accounts_seq"] == 3
+
+
+def test_an_agent_gone_in_a_refused_delta_is_still_named_in_the_next():
+    """The service still holds what the last applied push left it, so an agent that went in a refused delta is named
+    again in the next, with the reason it went for."""
+    chain = dp.AccountsChain(epoch="e1")
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    _applied(chain, fields)
+    now = {1: FULL[1], 2: FULL[2]}
+    refused = _refused_delta(chain, None, now=now, deregistered={3})
+    assert refused["accounts_removed"] == [{"uid": 3, "reason": "deregistered"}]
+    fields, _ = chain.decide(chain.take_keys(), now, deregistered=set())
+    assert fields["accounts_base"] == 1 and fields["accounts_removed"] == [{"uid": 3, "reason": "deregistered"}]
+    _applied(chain, fields)
+    fields, _ = chain.decide(chain.take_keys(), now)
+    assert fields["accounts_removed"] == [], "applied: the service no longer holds it"
 
 
 def test_asking_the_engine_for_every_account_or_a_whole_state_makes_the_next_push_full():
@@ -152,3 +223,15 @@ def test_pushes_go_out_in_order_and_a_long_queue_drops_the_oldest_waiting():
     assert [t for t, _ in seen] == [1, 2, 3]
     assert dict(seen)[2] is True, "two behind it when its turn came: it sends no accounts"
     assert dict(seen)[1] is False and dict(seen)[3] is False
+
+
+def test_a_push_is_recorded_once():
+    """push_in_order records a push's answer once, and records a failure on its way out: a second word on the same push
+    changes nothing, so an applied full push is not taken back as a refused one."""
+    chain = dp.AccountsChain(epoch="e1")
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    _applied(chain, fields)
+    chain.record(None, {}, {})
+    chain.note_state(_acc((1, 0)), dirty_only=True, book_fees={})
+    fields, _ = chain.decide(chain.take_keys(), FULL)
+    assert fields["accounts_mode"] == "delta" and fields["accounts_base"] == 1

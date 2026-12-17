@@ -248,7 +248,28 @@ def decode_reply(payload, *, engine: str, version: int, max_bytes: int, max_inst
             raise ReplyRefused("books part is not empty")
     if len(main) > _encoded_cap(max_bytes):
         raise ReplyRefused(f"encoded text of {len(main)} characters passes its bound")
-    raw = bounded_decompress(_b64(main), engine, max_bytes)
+    return _read_response(bounded_decompress(_b64(main), engine, max_bytes), json_codec, max_instructions)
+
+
+def frame_cap(max_bytes: int) -> int:
+    """The longest compressed form of at most max_bytes: a binary reply body (taos.im.protocol.wire) is read no
+    further than this."""
+    return max_bytes + max_bytes // 64 + 1024
+
+
+def decode_reply_bytes(body: bytes, *, engine: str, max_bytes: int, max_instructions: int) -> dict | None:
+    """A binary reply's response (taos.im.protocol.wire: the body is the compressed payload, no base64 and no
+    container), read under the bounds of decode_reply. Raises ReplyRefused, naming the bound."""
+    if engine not in decompressors:
+        raise ReplyRefused(f"unknown compression engine {engine!r}")
+    if len(body) > frame_cap(max_bytes):
+        raise ReplyRefused(f"body of {len(body)} bytes passes its bound")
+    return _read_response(bounded_decompress(body, engine, max_bytes), False, max_instructions)
+
+
+def _read_response(raw: bytes, json_codec: bool, max_instructions: int) -> dict | None:
+    """The response field of a decompressed reply payload, its instruction count checked from the array header
+    before it is decoded."""
     codec = msgspec.json if json_codec else msgspec.msgpack
     try:
         response = bytes(codec.decode(raw, type=_ReplyEnvelope).response)

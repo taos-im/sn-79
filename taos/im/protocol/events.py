@@ -149,6 +149,10 @@ class FinanceEvent(SimulationEvent):
                 return PriceBandEvent.model_construct(**json)
             case "EDA":
                 return InstructionDroppedEvent.model_construct(**json)
+            case "EUB":
+                return UnbackedCancelEvent.model_construct(**json)
+            case "ECR":
+                return SLTPCloseRefusedEvent.model_construct(**json)
 
 class SimulationStartEvent(FinanceEvent):
     """
@@ -920,6 +924,31 @@ class AgentEventHistory(EventHistory):
         """Return all order cancellations indexed by timestamp."""
         return {ts: e for ts, e in self.events.items() if isinstance(e, OrderCancellationEvent)}
 
+    def carry_into_new_run(self, old_ts: int, new_ts: int) -> 'AgentEventHistory':
+        """
+        Move the held events onto a new simulation run's clock, as the validator moves its own histories.
+
+        A run starts its clock again. The retention trim in `append` measures from `end`, the latest time
+        held, so without this the window stays on the old run's clock and every event of the new run is
+        kept. An event at `t` in the old run, whose last state was at `old_ts`, is held at
+        `new_ts - (old_ts - t)`: before the new run's first state at `new_ts`, the window continuous across
+        the boundary, and the old run's events trimmed as the new run passes them.
+
+        Args:
+            old_ts (int): The old run's last state timestamp.
+            new_ts (int): The new run's first state timestamp.
+
+        Returns:
+            AgentEventHistory: Self, on the new run's clock.
+        """
+        offset = new_ts - old_ts
+        self.events = {ts + offset: event for ts, event in self.events.items()}
+        if self.start is not None:
+            self.start += offset
+        if self.end is not None:
+            self.end += offset
+        return self
+
     def append(self, state: 'MarketSimulationStateUpdate') -> 'AgentEventHistory':
         """
         Append new events from a MarketSimulationStateUpdate into this history.
@@ -1153,3 +1182,122 @@ class InstructionDroppedEvent(FinanceEvent):
             return f"RESPONSE VOIDED AT ADMISSION : {self.n} INSTRUCTION(S) DROPPED ({self.m})"
         book = f" ON BOOK {self.b}" if self.b is not None else ""
         return f"{self.k}{book} DROPPED AT ADMISSION ({self.m})"
+
+
+class UnbackedCancelEvent(FinanceEvent):
+    """
+    An order the exchange cancelled because the chain no longer backs it (exchange mode): after a withdrawal the chain
+    held less than the account's resting orders reserve in a currency, so the newest orders in that currency were
+    cancelled until what is reserved fits. The order's own cancellation notice is sent as for any cancel; this one says
+    why, once per order.
+
+    Attributes:
+        bookId (int | None): The book the order was on.
+        clientOrderId (int | None): The agent's own identifier for the order, when it gave one.
+        orderId (int | None): The engine's id for the order.
+        currency (str): 'quote' or 'alpha', the currency the chain fell short in.
+        shortfall (float): How far the account's reservations exceeded what the chain held in that currency.
+        message (str): The reason, 'UNBACKED'.
+    """
+    y : Literal['EUB'] = Field(alias="type", default='EUB')
+    b : int | None = Field(alias="bookId", default=None)
+    c : int | None = Field(alias="clientOrderId", default=None)
+    o : int | None = Field(alias="orderId", default=None)
+    u : str = Field(alias="currency")
+    v : float = Field(alias="shortfall")
+    m : str = Field(alias="message", default="UNBACKED")
+
+    @property
+    def bookId(self) -> int | None:
+        """Readable accessor for wire field ``b``."""
+        return self.b
+
+    @property
+    def clientOrderId(self) -> int | None:
+        """Readable accessor for wire field ``c``."""
+        return self.c
+
+    @property
+    def orderId(self) -> int | None:
+        """Readable accessor for wire field ``o``."""
+        return self.o
+
+    @property
+    def currency(self) -> str:
+        """Readable accessor for wire field ``u``."""
+        return self.u
+
+    @property
+    def shortfall(self) -> float:
+        """Readable accessor for wire field ``v``."""
+        return self.v
+
+    @property
+    def message(self) -> str:
+        """Readable accessor for wire field ``m``."""
+        return self.m
+
+    def __str__(self):
+        book = f" ON BOOK {self.b}" if self.b is not None else ""
+        oid = f" #{self.o}" if self.o is not None else ""
+        return f"ORDER{oid}{book} CANCELLED UNBACKED : {self.u} SHORT BY {self.v} ({self.m})"
+
+
+class SLTPCloseRefusedEvent(FinanceEvent):
+    """
+    A stop-loss or take-profit close the exchange's pool refused (exchange mode). At the trigger the venue closes the
+    position with a market order; a close the pool cuts at the price band is held and tried again, and one it refuses
+    for any other reason (the account short of what it would sell, an ill-formed pool) is dropped, not re-armed. The
+    position stays open. Sent once per close; the originating order is not refused and keeps its fills.
+
+    Attributes:
+        bookId (int | None): The book the position is on.
+        clientOrderId (int | None): The agent's own identifier for the originating order, when it gave one.
+        orderId (int | None): The engine's id for the originating order, the one the SL/TP was attached to.
+        side (int): The close's direction, 0 a buy and 1 a sell.
+        volume (float): The alpha the close would have bought or sold.
+        message (str): The pool's refusal code, e.g. 'INSUFFICIENT_FUNDS'.
+    """
+    y : Literal['ECR'] = Field(alias="type", default='ECR')
+    b : int | None = Field(alias="bookId", default=None)
+    c : int | None = Field(alias="clientOrderId", default=None)
+    o : int | None = Field(alias="orderId", default=None)
+    s : int = Field(alias="side", default=0)
+    v : float = Field(alias="volume", default=0.0)
+    m : str = Field(alias="message", default="UNSPECIFIED")
+
+    @property
+    def bookId(self) -> int | None:
+        """Readable accessor for wire field ``b``."""
+        return self.b
+
+    @property
+    def clientOrderId(self) -> int | None:
+        """Readable accessor for wire field ``c``."""
+        return self.c
+
+    @property
+    def orderId(self) -> int | None:
+        """Readable accessor for wire field ``o``."""
+        return self.o
+
+    @property
+    def side(self) -> int:
+        """Readable accessor for wire field ``s``."""
+        return self.s
+
+    @property
+    def volume(self) -> float:
+        """Readable accessor for wire field ``v``."""
+        return self.v
+
+    @property
+    def message(self) -> str:
+        """Readable accessor for wire field ``m``."""
+        return self.m
+
+    def __str__(self):
+        book = f" ON BOOK {self.b}" if self.b is not None else ""
+        oid = f" OF ORDER #{self.o}" if self.o is not None else ""
+        side = "SELL" if self.s else "BUY"
+        return f"SL/TP CLOSE{oid}{book} REFUSED : {side} {self.v} NOT CLOSED ({self.m})"

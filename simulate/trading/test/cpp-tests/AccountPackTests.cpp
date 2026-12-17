@@ -15,10 +15,12 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 #include <msgpack.hpp>
+#include <range/v3/view/map.hpp>
 
 #include <array>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -150,6 +152,15 @@ protected:
 }  // namespace
 
 //-------------------------------------------------------------------------
+
+// A state goes out without the handshake header until a validator answers with it, and again once one carrying it goes
+// unanswered through three resends; either way its body offers the header, under either form of the accounts.
+TEST_F(AccountPackTest, EveryStateOffersTheHandshakeHeader)
+{
+    EXPECT_EQ(at(pack().get(), "tsn").as<int>(), 1);
+    exchange->dirtyAccountsOnly() = false;
+    EXPECT_EQ(at(pack().get(), "tsn").as<int>(), 1);
+}
 
 TEST_F(AccountPackTest, AFreshAccountIsPublishedInFull)
 {
@@ -380,3 +391,28 @@ TEST_F(AccountPackTest, ATieredPolicyKeepsEveryEntryWithItsOwnFees)
 }
 
 //-------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------
+
+// EVERY AGENT'S NOTICES ARE PACKED UNDER ITS OWN ID. The notices were listed for 0 to the count of remote agents less
+// one, while the accounts list their ids: with ids not running from 0, an agent's notices went missing and an id
+// with no account was listed.
+TEST_F(AccountPackTest, NoticesAreListedForTheIdsTheAccountsAre)
+{
+    AgentId template_{-1};
+    for (const auto id : ranges::views::keys(exchange->accounts())) {
+        if (id >= 0) template_ = id;
+    }
+    ASSERT_GE(template_, 0) << "the fixture has no remote agent";
+    ASSERT_TRUE(exchange->accounts().registerRemote(AgentId{500}, exchange->accounts().at(template_).holdings()));
+
+    const auto state = pack();
+    const auto keys = [](const msgpack::object& map) {
+        std::set<int64_t> out;
+        for (const auto& kv : std::span{map.via.map.ptr, map.via.map.size}) out.insert(kv.key.as<int64_t>());
+        return out;
+    };
+    const auto accounts = keys(at(state.get(), "accounts"));
+    ASSERT_TRUE(accounts.contains(500));
+    EXPECT_EQ(keys(at(state.get(), "notices")), accounts) << "the notices are not listed for the accounts' ids";
+}

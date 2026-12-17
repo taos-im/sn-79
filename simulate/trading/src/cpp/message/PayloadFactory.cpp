@@ -111,6 +111,10 @@ MessagePayload::Ptr PayloadFactory::createFromJsonMessage(const rapidjson::Value
     else if (type == "ERROR_RESPONSE_RESET_AGENT") {
         return ResetAgentsErrorResponsePayload::fromJson(payloadJson);
     }
+    // A trader's retirement from the venue names the trader by the instruction's agent id and carries nothing else.
+    else if (type == "RETIRE_TRADER") {
+        return MessagePayload::create<EmptyPayload>();
+    }
     else if (type == "EVENT_SIMULATION_START" || type == "EVENT_SIMULATION_END") {
         return MessagePayload::create<EmptyPayload>();
     }
@@ -303,6 +307,9 @@ MessagePayload::Ptr PayloadFactory::createFromMessagePack(
     }
     else if (type == "ERROR_RESPONSE_RESET_AGENT") {
         return makePayload.operator()<ResetAgentsErrorResponsePayload>();
+    }
+    else if (type == "RETIRE_TRADER") {
+        return MessagePayload::create<EmptyPayload>();
     }
     else if (type == "EVENT_SIMULATION_START" || type == "EVENT_SIMULATION_END") {
         return MessagePayload::create<EmptyPayload>();

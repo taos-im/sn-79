@@ -96,6 +96,8 @@ EXEMPT = {
                      "clears volume_sums and the next round's set follows",
     # round timing the report publishes: the validator's own clocks, not per-uid state
     "round_gaps": "wall seconds between states, validator-wide", "query_waits": "the query service's wait per round",
+    "query_queue": "the late-answer queue's counts for the last round, validator-wide",
+    "_late_states": "the round's late answers by agent id, replaced from each round's result, never carried",
     "reward_gate_waits": "waits for the reward lock, validator-wide", "_round_clock": "the last state's wall time",
     "simulation_timestamp": "clock", "effective_max_uids": "scalar", "reward_cores": "worker count",
     "subtensor": "chain handle", "metagraph": "chain view", "wallet": "wallet", "uid": "own uid",
@@ -117,6 +119,8 @@ EXEMPT = {
     "legs_clock": "the per-entry legs' cadence (the last run's time and the states since), one for all uids",
     "legs_elsewhere": "main's flag: the scoring service alone runs the per-entry legs",
     "service_legs": "the service's last shipped inventory view and legs time, published only, one for all uids",
+    "service_clock": "the service's last reading of stamps ahead of the clock, a gauge only, one for all uids",
+    "_scoring_shadow": "main's handle on the scoring service process, validator-wide",
     "_slot_cache": "derived cache of the uids whose volume slots are set up, keyed by object identity",
     "_ib_cache": "derived cache of the uids whose starting balances are taken, keyed by object identity",
     "debeta_presence_shares": "per-round, from presence", "_trading_score_ema_ts": "a timestamp",

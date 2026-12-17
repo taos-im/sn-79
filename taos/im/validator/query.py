@@ -23,13 +23,14 @@ from typing import Dict, Any
 from collections import defaultdict
 import aiohttp
 import msgpack
+import pybase64
 from taos.im.protocol.simulator import PackedOrders
 from taos.im.validator.block_stats import sent_counts
-from taos.im.validator.delays import set_delays
+from taos.im.validator.delays import QUERY_QUEUE_COUNTS, set_delays
 from taos.im.validator import offmain_build
 from taos.im.protocol.instructions import PlaceOrderInstruction
-from taos.im.protocol import MarketSimulationStateUpdate
-from taos.im.utils.compress import reply_bounds
+from taos.im.protocol import MarketSimulationStateUpdate, wire
+from taos.im.utils.compress import ReplyRefused, decode_reply_bytes, frame_cap, reply_bounds
 # Optional component; not part of this tree. Import is guarded, and the parse_dict branch below that uses
 # ExchangeStateUpdate is gated on exchange-mode requests.
 try:
@@ -65,6 +66,149 @@ def _query_fanout_enabled():
 def _prebuilt(service):
     """neuron.query_prebuilt: each round's requests are built and signed before the first is sent (_query_prebuilt)."""
     return bool(getattr(getattr(getattr(service, "config", None), "neuron", None), "query_prebuilt", False))
+
+
+def _binary(service):
+    """neuron.query_binary, with neuron.query_prebuilt: a miner whose replies say it reads the binary wire
+    (taos.im.protocol.wire) gets its request as one msgpack body and answers with the compressed response, instead of
+    base64 inside JSON. Off by default; off, every miner gets the JSON route's request."""
+    neuron = getattr(getattr(service, "config", None), "neuron", None)
+    return bool(getattr(neuron, "query_binary", False)) and _prebuilt(service)
+
+
+def _window(service):
+    """neuron.query_window: the seconds each miner's call is waited for in its own round, from its own request's start;
+    a call still pending then is kept open for a later round. 0, the default, is off."""
+    neuron = getattr(getattr(service, "config", None), "neuron", None)
+    try:
+        return max(float(getattr(neuron, "query_window", 0.0) or 0.0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _hard_cap(service):
+    """neuron.query_hard_cap: with the window on, the timeout each call is sent with; a call that reaches it without an
+    answer is a miss."""
+    neuron = getattr(getattr(service, "config", None), "neuron", None)
+    try:
+        return float(getattr(neuron, "query_hard_cap", 4.0) or 4.0)
+    except (TypeError, ValueError):
+        return 4.0
+
+
+def receive_timeout(service):
+    """How long the idle loop blocks on the request queue: 1 s, or not at all while a call kept open is still running,
+    so its answer is read (and timed) as it arrives."""
+    calls = getattr(service, "_open_calls", None) or {}
+    return 0.0 if any(not call.task.done() for call in calls.values()) else 1.0
+
+
+class OpenCall:
+    """A call kept past its window (neuron.query_window): the task still answering, the request it carries, the
+    timestamp of the state it answers, the hotkey it was sent to, its request's start (time.time()), the window and
+    cap it was sent under, and the dendrite whose session carries it."""
+    __slots__ = ("uid", "task", "synapse", "state", "hotkey", "start", "window", "cap", "dendrite")
+
+    def __init__(self, uid, task, synapse, state, hotkey, start, window, cap, dendrite=None):
+        self.uid, self.task, self.synapse, self.state, self.hotkey = uid, task, synapse, state, hotkey
+        self.start, self.window, self.cap, self.dendrite = start, window, cap, dendrite
+
+
+def _process_time(synapse):
+    try:
+        return float(synapse.dendrite.process_time)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def settle_open_calls(open_calls, hotkeys, deregistered, now):
+    """Settles the calls kept open since the last round, before this round's requests go out.
+
+    A call to a uid that was deregistered or whose hotkey changed is dropped (cancelled). A call that completed is
+    taken: a timeout (it reached the cap) is a miss, any other answer a late answer, tagged with the state it answered,
+    its process time, the window and the cap. A call still pending past its cap is a miss and is cancelled. The rest
+    stay open. Every uid that kept its call into this round (taken, missed or still open) is excluded from this round's
+    requests, so a uid never has two answers in one round. Returns (settled, still_open): settled holds 'responses'
+    ({uid: synapse}, the late answers and the misses as timeouts), 'late' ({uid: tag}), 'excluded' (a set) and the
+    counts 'late_taken', 'missed_at_cap' and 'dropped'."""
+    responses, late, excluded, still_open = {}, {}, set(), {}
+    taken = missed = dropped = 0
+    for uid, call in open_calls.items():
+        if uid in deregistered or hotkeys.get(uid) != call.hotkey:
+            if not call.task.done():
+                call.task.cancel()
+            dropped += 1
+            continue
+        excluded.add(uid)
+        if call.task.done():
+            try:
+                _uid, synapse = call.task.result()
+            except (asyncio.CancelledError, Exception):
+                synapse = None
+            if synapse is None or getattr(synapse, "is_timeout", False):
+                synapse = synapse if synapse is not None else call.synapse
+                synapse.dendrite.status_code = 408
+                responses[uid] = synapse
+                missed += 1
+            else:
+                responses[uid] = synapse
+                late[uid] = {"state": call.state, "process_time": _process_time(synapse), "window": call.window,
+                             "cap": call.cap}
+                taken += 1
+        elif now - call.start >= call.cap:
+            call.task.cancel()
+            call.synapse.dendrite.status_code = 408
+            responses[uid] = call.synapse
+            missed += 1
+        else:
+            still_open[uid] = call
+    return {"responses": responses, "late": late, "excluded": excluded, "late_taken": taken,
+            "missed_at_cap": missed, "dropped": dropped}, still_open
+
+
+def query_queue_line(window, counts):
+    """[QUERY-QUEUE] window=<W> on_time=<n> late_taken=<n> missed_at_cap=<n> open=<n> excluded=<n>: the round's late-
+    answer queue (neuron.query_window), one line per round for the monitors."""
+    return f"[QUERY-QUEUE] window={window} " + " ".join(f"{name}={int(counts.get(name, 0))}"
+                                                        for name in QUERY_QUEUE_COUNTS)
+
+
+async def _wait_windows(tasks, uids, starts, window):
+    """Waits until every call has answered or used its own window, each window running from that call's own start
+    (starts: uid -> time.time() its request started; a call not started yet is waited for). Returns (done, pending)."""
+    uid_of = dict(zip(tasks, uids))
+    while True:
+        pending = [t for t in tasks if not t.done()]
+        if not pending:
+            break
+        started = [starts.get(uid_of[t]) for t in pending]
+        if any(s is None for s in started):
+            wait_s = window
+        else:
+            wait_s = max(started) + window - time.time()
+            if wait_s <= 0:
+                break
+        await asyncio.wait(pending, timeout=wait_s, return_when=asyncio.ALL_COMPLETED)
+    done = {t for t in tasks if t.done()}
+    return done, {t for t in tasks if t not in done}
+
+
+class _NoRoute(Exception):
+    """A binary request answered 404: the miner does not serve the binary route."""
+
+
+async def _read_capped(response, cap: int) -> bytes:
+    """A reply body, read no further than cap bytes."""
+    declared = response.content_length
+    if declared is not None and declared > cap:
+        raise ReplyRefused(f"declares {declared} bytes, past its bound of {cap}")
+    chunks, size = [], 0
+    async for chunk in response.content.iter_any():
+        size += len(chunk)
+        if size > cap:
+            raise ReplyRefused(f"passes its bound of {cap} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 KEEP_ALIVE_S = 120  # an idle kept connection's life, as the stock miner keeps its side
@@ -820,7 +964,8 @@ class QueryService:
         executor.shutdown(wait=False)
         return synapse_responses, completed_count
 
-    async def _query_fanout(self, axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout):
+    async def _query_fanout(self, axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout,
+                            window=0.0, state=None):
         """Single-event-loop fan-out (QUERY_FANOUT=1). No per-call threads: reuses
         bt.Dendrite.call on the shared pooled session, so request signing and
         process_server_response are byte-for-byte bittensor's own — only the
@@ -828,12 +973,20 @@ class QueryService:
         sign/serialise prep inline (dispatch stays staggered at high miner count);
         Step 2 will move that prep to the compression process pool to kill the
         stagger. Returns (synapse_responses, completed_count).
+
+        With a window (neuron.query_window, `window` > 0) each call is sent with the hard cap as its timeout, the wait
+        ends once every miner has answered or used its own window from its own request's start, and the calls still
+        pending are kept open in self._open_calls, tagged with `state` (the timestamp of the state they answer),
+        instead of cancelled.
         """
         synapse_responses = {}
         neuron_timeout = self.config.neuron.timeout
+        if window > 0:
+            neuron_timeout = per_task_timeout = _hard_cap(self)
         _prof_offsets = []
         _prof_durations = []
         _call_times = self._call_times = {}
+        _starts = {}
 
         async def fire_uid(uid, axon, synapse):
             """Send without awaiting a response body (fire-and-forget notification).
@@ -844,6 +997,7 @@ class QueryService:
                 synapse: The notification to send.
             """
             _t = time.time()
+            _starts[uid] = _t
             _prof_offsets.append(_t - query_start)
             try:
                 response = await asyncio.wait_for(
@@ -862,28 +1016,43 @@ class QueryService:
                 _prof_durations.append(time.time() - _t)
                 _call_times[uid] = time.time() - _t
 
+        fired = [(index, uid) for index, uid in round_order(uid_list) if uid not in deregistered_uids]
         query_tasks = [
             asyncio.create_task(fire_uid(uid, self.metagraph.axons[index], axon_synapses[uid]))
-            for index, uid in round_order(uid_list)
-            if uid not in deregistered_uids
+            for index, uid in fired
         ]
 
         bt.logging.info(
             f"Created {len(query_tasks)} fanout query tasks, "
-            f"starting wait with {self.config.neuron.global_query_timeout}s timeout"
+            + (f"starting wait with a {window}s window per miner (cap {neuron_timeout}s)" if window > 0 else
+               f"starting wait with {self.config.neuron.global_query_timeout}s timeout")
         )
 
-        done, pending = await asyncio.wait(
-            query_tasks,
-            timeout=self.config.neuron.global_query_timeout,
-            return_when=asyncio.ALL_COMPLETED,
-        )
+        if window > 0:
+            done, pending = await _wait_windows(query_tasks, [uid for _index, uid in fired], _starts, window)
+        else:
+            done, pending = await asyncio.wait(
+                query_tasks,
+                timeout=self.config.neuron.global_query_timeout,
+                return_when=asyncio.ALL_COMPLETED,
+            )
 
         elapsed = time.time() - query_start
         self._last_wait_s = elapsed
         bt.logging.info(f"Wait completed (fanout): {len(done)} done, {len(pending)} pending in {elapsed:.4f}s")
 
-        if pending:
+        if pending and window > 0:
+            # kept open, not cancelled: each is settled at a later round (settle_open_calls)
+            open_calls = getattr(self, "_open_calls", None)
+            if open_calls is None:
+                open_calls = self._open_calls = {}
+            for task, (index, uid) in zip(query_tasks, fired):
+                if task in pending:
+                    hotkey = getattr(self.metagraph.axons[index], "hotkey", None)
+                    open_calls[uid] = OpenCall(uid, task, axon_synapses[uid], state, hotkey,
+                                               _starts.get(uid, time.time()), window, neuron_timeout, self.dendrite)
+            pending = set()
+        elif pending:
             bt.logging.warning(
                 f"Global timeout ({self.config.neuron.global_query_timeout}s) reached with "
                 f"{len(pending)} tasks still pending — cancelling"
@@ -908,7 +1077,8 @@ class QueryService:
         _log_query_profile(" fanout", _prof_offsets, _prof_durations)
         return synapse_responses, completed_count
 
-    async def _query_prebuilt(self, axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout):
+    async def _query_prebuilt(self, axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout,
+                              binary=frozenset(), bounds=None):
         """The fan-out's requests, prepared once per round (neuron.query_prebuilt).
 
         The same body bytes, headers and reply handling as Dendrite.call, with one nonce and header set per round and
@@ -917,6 +1087,12 @@ class QueryService:
         arrive: a miner's process_time and timeout run from when its own request leaves. Each round's nonce is above
         the previous round's, so a kept dendrite's nonces still increase after the clock steps back. Falls back to the
         fan-out when the synapse declares hashed fields, whose body hash differs per miner.
+
+        neuron.query_binary: a uid in `binary` gets the frames of its JSON request as one msgpack body on wire.ROUTE
+        (wire.request_of), with the same headers and signature, and its reply (the compressed response) is read as it
+        arrives, under `bounds` (reply_bounds: the instruction and byte caps validate_responses applies to a JSON
+        reply). A 404 there is sent again as JSON inside the same deadline, and the uid gets JSON until its replies say
+        it reads the wire again. With the option off every uid gets JSON, whatever `binary` names.
         Returns (synapse_responses, completed_count).
         """
         import json
@@ -926,6 +1102,8 @@ class QueryService:
                 if uid not in deregistered_uids and axon_synapses.get(uid) is not None]
         if not live:
             return {}, 0
+        if not _binary(self):
+            binary = frozenset()
         first = axon_synapses[live[0][1]]
         if type(first).required_hash_fields:
             return await self._query_fanout(axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout)
@@ -938,10 +1116,11 @@ class QueryService:
         base_headers = first.model_copy().to_headers()  # to_headers() stores a size on the synapse it reads
         base_headers["Content-Type"] = "application/json"
         marker = json.dumps("\x00books\x00")
-        encoded = {}
-        prepared = []
-        for index, uid in live:
-            axon, synapse = self.metagraph.axons[index], axon_synapses[uid]
+        encoded, decoded, json_requests = {}, {}, {}
+
+        def signed(index, synapse):
+            """The synapse's terminals and signature for this round, and its headers less the body's size."""
+            axon = self.metagraph.axons[index]
             synapse.timeout = neuron_timeout
             synapse.dendrite = TerminalInfo(**shared)
             synapse.axon = TerminalInfo(ip=axon.ip, port=axon.port, hotkey=axon.hotkey)
@@ -951,8 +1130,12 @@ class QueryService:
             headers.update({
                 "bt_header_axon_ip": str(axon.ip), "bt_header_axon_port": str(axon.port),
                 "bt_header_axon_hotkey": str(axon.hotkey), "bt_header_dendrite_signature": synapse.dendrite.signature,
-                "total_size": str(synapse.get_total_size()),  # per miner, into the body too, as to_headers() does
             })
+            return axon, headers
+
+        def prepare(index, uid, synapse):
+            axon, headers = signed(index, synapse)
+            headers["total_size"] = str(synapse.get_total_size())  # per miner, into the body too, as to_headers() does
             body = synapse.model_dump()
             books = synapse.compressed.get("books") if isinstance(synapse.compressed, dict) else None
             if books is None:
@@ -962,40 +1145,121 @@ class QueryService:
                     encoded[id(books)] = json.dumps(books)
                 body["compressed"] = dict(body["compressed"], books="\x00books\x00")
                 body = json.dumps(body).replace(marker, encoded[id(books)], 1)
-            prepared.append((uid, d._get_endpoint_url(axon, request_name=synapse.__class__.__name__), headers,
-                             body.encode(), synapse))
+            return (uid, d._get_endpoint_url(axon, request_name=synapse.__class__.__name__), headers, body.encode(),
+                    synapse, False)
+
+        def prepare_binary(index, uid, synapse):
+            """uid's request on the binary route, or on the JSON route when it carries no frames to send there."""
+            if not isinstance(synapse, MarketSimulationStateUpdate):
+                return prepare(index, uid, synapse)
+            compressed = synapse.compressed
+            text = compressed.get("books") if isinstance(compressed, dict) else None
+            books = None
+            if isinstance(text, str):
+                books = decoded.get(id(text))
+                if books is None:
+                    books = decoded[id(text)] = pybase64.b64decode(text)
+            body = wire.request_of(synapse, books)
+            if body is None:
+                return prepare(index, uid, synapse)
+            axon, headers = signed(index, synapse)
+            headers.update({"total_size": str(len(body)), "Content-Type": wire.CONTENT_TYPE})
+            # kept for a resend as JSON; off the synapse, which carries only the reply, read at its arrival
+            json_requests[uid], synapse.compressed = compressed, None
+            return (uid, d._get_endpoint_url(axon, request_name=wire.ROUTE), headers, body, synapse, True)
+
+        prepared = [prepare_binary(index, uid, axon_synapses[uid]) if uid in binary
+                    else prepare(index, uid, axon_synapses[uid]) for index, uid in live]
+        index_of = {uid: index for index, uid in live}
 
         session = await d.session
         offsets, durations = [], []
         call_times = self._call_times = {}
-        keep, retried = _reusing(self), [0]
+        keep, retried, fell_back = _reusing(self), [0], []
         opened_before = getattr(self, '_connections', {}).get("new", 0)
+        max_instructions, max_bytes = bounds or (0, 0)  # reply_bounds: the instruction cap, then the byte cap
 
-        async def post(uid, url, headers, body, synapse):
+        async def read_binary(uid, response, synapse):
+            """A binary reply's body, with the reply's status on the synapse: the body on a 200, None on an error
+            answer or a body past its bound. Raises _NoRoute on a 404, a miner without the binary route."""
+            if response.status == 200 and response.content_type == wire.CONTENT_TYPE:
+                message = response.headers.get("bt_header_axon_status_message", "Success")
+                synapse.axon.status_code = synapse.dendrite.status_code = 200
+                synapse.axon.status_message = synapse.dendrite.status_message = message
+                try:
+                    return await _read_capped(response, frame_cap(max_bytes))
+                except ReplyRefused as ex:
+                    bt.logging.warning(f"Reply from UID {uid} dropped: {ex}")
+                    return None
+            if response.status == 404:
+                raise _NoRoute()
+            try:
+                message = json.loads(await _read_capped(response, 64 * 1024)).get("message")
+            except Exception:
+                message = None
+            synapse.axon.status_code = synapse.dendrite.status_code = response.status
+            synapse.axon.status_message = synapse.dendrite.status_message = message
+            return None
+
+        def take_binary(uid, synapse, body):
+            """A binary reply's response into the synapse, read under the bounds of a JSON one."""
+            try:
+                reply = decode_reply_bytes(body, engine=synapse.compression_engine, max_bytes=max_bytes,
+                                           max_instructions=max_instructions)
+            except ReplyRefused as ex:
+                bt.logging.warning(f"Reply from UID {uid} dropped: {ex}")
+                return
+            if reply is not None:
+                try:
+                    synapse.response = reply
+                except Exception as ex:
+                    bt.logging.warning(f"Reply from UID {uid} dropped: response does not validate: {str(ex)[:300]}")
+
+        async def post(uid, url, headers, body, synapse, is_binary):
             first = time.time()
             offsets.append(first - query_start)
             first_m = time.monotonic()
-            for attempt in (0, 1):
+            resent = retried_once = False
+            while True:
                 sent = time.monotonic()
                 clock = {}
                 _WIRE_CLOCK.set(clock)  # the session's trace stamps this attempt's request written and answer read
-                # a retry runs inside the first attempt's deadline, never on a fresh one
-                total = synapse.timeout - (sent - first_m) if attempt else synapse.timeout
+                # a resend runs inside the first attempt's deadline, never on a fresh one
+                total = synapse.timeout - (sent - first_m) if resent else synapse.timeout
                 try:
+                    reply = None
                     async with session.post(url=url, headers=headers, data=body,
                                             timeout=aiohttp.ClientTimeout(total=total)) as response:
-                        d.process_server_response(response, await response.json(), synapse)
+                        if is_binary:
+                            reply = await read_binary(uid, response, synapse)
+                            # the trace stamps an answer read only inside response.read(), which a capped read skips
+                            clock["read"] = time.monotonic()
+                        else:
+                            d.process_server_response(response, await response.json(), synapse)
                     wire_sent, wire_read = clock.get("sent"), clock.get("read")
                     if wire_sent is not None and wire_read is not None and wire_read >= wire_sent:
                         synapse.dendrite.process_time = str(wire_read - wire_sent)
                     else:
                         synapse.dendrite.process_time = str(time.monotonic() - sent)
+                    if reply is not None:
+                        take_binary(uid, synapse, reply)  # after the clock: decoding is not the miner's time
+                except _NoRoute:
+                    # a miner back on a release without the binary route: the same request as JSON, now
+                    fell_back.append(uid)
+                    said = getattr(self, '_binary_uids', None)
+                    if said:
+                        said.pop(uid, None)
+                    synapse.compressed = json_requests.pop(uid)
+                    _, url, headers, body, synapse, is_binary = prepare(index_of[uid], uid, synapse)
+                    resent = True
+                    continue
                 except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as e:
                     # a kept connection the miner closed between rounds: once, on a new one, with time left for it; a
                     # connect that failed is not retried, since no connection reaches that miner
-                    if (keep and attempt == 0 and not isinstance(e, aiohttp.ClientConnectorError)
+                    if (keep and not retried_once and not isinstance(e, aiohttp.ClientConnectorError)
                             and synapse.timeout - (time.monotonic() - first_m) > RETRY_MIN_S):
                         retried[0] += 1
+                        resent = retried_once = True
                         continue
                     synapse = d.process_error_message(synapse, synapse.__class__.__name__, e)
                 except Exception as e:
@@ -1009,8 +1273,8 @@ class QueryService:
             try:
                 return await asyncio.wait_for(post(*args), timeout=per_task_timeout)
             except asyncio.TimeoutError:
-                args[-1].dendrite.status_code = 408
-                return args[0], args[-1]
+                args[4].dendrite.status_code = 408
+                return args[0], args[4]
             finally:
                 call_times[args[0]] = time.monotonic() - started
 
@@ -1038,6 +1302,11 @@ class QueryService:
         if keep:
             opened = getattr(self, '_connections', {}).get("new", 0) - opened_before
             bt.logging.info(f"[QUERY-CONN] sent={len(prepared)} new_connections={opened} retried={retried[0]}")
+        if _binary(self):
+            sizes = sorted(len(p[3]) for p in prepared)
+            on_binary = sum(p[5] for p in prepared)
+            bt.logging.info(f"[QUERY-WIRE] binary={on_binary} json={len(prepared) - on_binary} "
+                            f"fell_back={len(fell_back)} body_kib_median={sizes[len(sizes) // 2] / 1024:.1f}")
         return synapse_responses, len(synapse_responses)
 
     async def query_miners(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1109,7 +1378,17 @@ class QueryService:
             self.metagraph = MinimalMetagraph(axon_list, uid_list)
             deregistered_uids = set(request_data['deregistered_uids'])
 
-            if not uid_list:
+            # neuron.query_window: the calls kept open since the last round are settled first, and their uids get no
+            # request this round
+            window = self._round_window(request_data) if _window(self) > 0 else 0.0
+            queue = None
+            if window > 0 or getattr(self, '_open_calls', None):
+                queue = self._settle_open_calls(request_data, deregistered_uids)
+                kept = [(axon, uid) for axon, uid in zip(axon_list, uid_list) if uid not in queue['excluded']]
+                axon_list, uid_list = [axon for axon, _ in kept], [uid for _, uid in kept]
+                self.metagraph = MinimalMetagraph(axon_list, uid_list)
+
+            if not uid_list and queue is None:
                 bt.logging.warning(
                     "No miners with reachable axons in metagraph — "
                     "skipping forward (will retry next tick)"
@@ -1128,13 +1407,15 @@ class QueryService:
 
             bt.logging.info(
                 f"Querying {len(self.metagraph.axons)} miners "
-                f"(UIDs: {min(uid_list)}-{max(uid_list)})"
+                + (f"(UIDs: {min(uid_list)}-{max(uid_list)})" if uid_list else "(each one's call still open)")
             )
 
             DendriteManager.configure_session(self)
 
             prebuilt = request_data.get('axon_synapses')
-            if prebuilt is not None and set(uid_list) <= set(prebuilt):  # neuron.query_prepayload: built in main
+            if not uid_list:
+                compressed_books, axon_synapses = None, {}
+            elif prebuilt is not None and set(uid_list) <= set(prebuilt):  # neuron.query_prepayload: built in main
                 compressed_books, axon_synapses = request_data['books_blob'], prebuilt
             else:
                 compressed_books, axon_synapses = build_axon_synapses(
@@ -1160,9 +1441,24 @@ class QueryService:
             # Both build the same synapse_responses dict + completed_count; the
             # missing-UID stub and validation below are shared.
             self._call_times = {}  # the fan-out paths fill it per uid; the threaded path leaves it empty
-            if _prebuilt(self):
+            if not uid_list:
+                synapse_responses, completed_count = {}, 0
+            elif window > 0:
+                synapse_responses, completed_count = await self._query_fanout(
+                    axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout,
+                    window=window, state=request_data.get('timestamp'),
+                )
+            elif _prebuilt(self):
+                # neuron.query_binary: the miners whose replies said they read the binary wire, under the reply bounds
+                # validate_responses applies; with it off, none
+                binary, bounds = frozenset(), None
+                if _binary(self):
+                    binary = self._binary_round(uid_list, request_data)
+                    bounds = reply_bounds(request_data.get('book_count', len(request_data['books'])),
+                                          request_data.get('max_instructions_per_book', 100))
                 synapse_responses, completed_count = await self._query_prebuilt(
-                    axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout
+                    axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout,
+                    binary=binary, bounds=bounds,
                 )
             elif _query_fanout_enabled():
                 synapse_responses, completed_count = await self._query_fanout(
@@ -1173,10 +1469,11 @@ class QueryService:
                     axon_synapses, uid_list, deregistered_uids, query_start, per_task_timeout
                 )
 
-            # Stub out any UID that never made it into synapse_responses.
+            # Stub out any UID that never made it into synapse_responses (a call kept open answers at a later round).
+            open_now = getattr(self, '_open_calls', None) or {}
             missing_count = 0
             for uid in uid_list:
-                if uid not in deregistered_uids and uid not in synapse_responses:
+                if uid not in deregistered_uids and uid not in synapse_responses and uid not in open_now:
                     stub = axon_synapses[uid]
                     stub.dendrite.status_code = 408
                     synapse_responses[uid] = stub
@@ -1184,6 +1481,15 @@ class QueryService:
 
             if missing_count > 0:
                 bt.logging.info(f"Filled in {missing_count} missing responses as timeouts")
+
+            counts = None
+            if queue is not None:
+                # the late answers and the misses fill the slots of the uids left out of this round's requests
+                synapse_responses.update(queue['responses'])
+                counts = {'on_time': completed_count, 'late_taken': queue['late_taken'],
+                          'missed_at_cap': queue['missed_at_cap'], 'open': len(open_now),
+                          'excluded': len(queue['excluded'])}
+                bt.logging.info(query_queue_line(window, counts))
 
             bt.logging.info(f"Collected {completed_count} Responses")
             if call_times_due(self):
@@ -1204,7 +1510,11 @@ class QueryService:
                 deregistered_uids
             )
             bt.logging.info(f"Validated Responses ({time.time()-validate_start:.4f}s).")
-            packed = self._pack_orders(synapse_responses, request_data['delays']) if 'delays' in request_data else {}
+            if _binary(self):
+                self._note_wire(synapse_responses, request_data)
+            late = queue['late'] if queue is not None else None
+            packed = (self._pack_orders(synapse_responses, request_data['delays'], late)
+                      if 'delays' in request_data else {})
 
             # Heavy cleanup (dealloc of ~255 request synapses + compressed books,
             # aiohttp session teardown) is DEFERRED to after the response is
@@ -1219,6 +1529,8 @@ class QueryService:
                 'responses': synapse_responses,
                 'capped': getattr(self, '_capped_pairs', None),
                 **packed,
+                # neuron.query_window: per late uid, the state it answered, its process time, the window and the cap
+                **({'late': late} if queue is not None else {}),
                 'validation_stats': {
                     "total_responses": total_responses,
                     "total_instructions": total_instructions,
@@ -1228,6 +1540,7 @@ class QueryService:
                     "wait": getattr(self, "_last_wait_s", None),
                     "dropped": dict(getattr(self, "_dropped_instructions", None) or {}),
                     "drops": list(getattr(self, "_dropped_detail", None) or []),
+                    **({"queue": {"window": window, **counts}} if counts is not None else {}),
                 }
             }
 
@@ -1242,6 +1555,77 @@ class QueryService:
             if gc_was_enabled:
                 gc.enable()
 
+    def _round_window(self, request_data):
+        """The window this round runs with (neuron.query_window, at most the hard cap): the fan-out path in simulation
+        mode only. With the window on and another path selected (prebuilt, threaded) or the exchange engine, one
+        warning and 0: the round runs as it does without the window."""
+        window = _window(self)
+        if window <= 0:
+            return 0.0
+        other = None
+        if (request_data or {}).get('engine_mode') == 'exchange':
+            other = "the exchange engine"
+        elif _prebuilt(self):
+            other = "the prebuilt path (neuron.query_prebuilt)"
+        elif not _query_fanout_enabled():
+            other = "the threaded path"
+        if other is not None:
+            if not getattr(self, '_window_warned', False):
+                self._window_warned = True
+                bt.logging.warning(f"neuron.query_window={window} is for the fan-out path in simulation mode; "
+                                   f"{other} is selected, so the window is off and every round runs as without it")
+            return 0.0
+        return min(window, _hard_cap(self))
+
+    def _settle_open_calls(self, request_data, deregistered_uids):
+        """The calls kept open since the last round, settled against this state's metagraph (settle_open_calls); the
+        ones still pending stay open."""
+        hotkeys = {uid: axon.get('hotkey') for uid, axon in enumerate(request_data.get('metagraph_axons') or [])}
+        settled, self._open_calls = settle_open_calls(getattr(self, '_open_calls', None) or {}, hotkeys,
+                                                      deregistered_uids, time.time())
+        if settled['dropped']:
+            bt.logging.info(f"Dropped {settled['dropped']} open call(s) to a uid deregistered or under a new hotkey")
+        return settled
+
+    def _carries_open_calls(self, dendrite):
+        """True while a call kept open (neuron.query_window) still runs on this dendrite's session."""
+        return any(call.dendrite is dendrite and not call.task.done()
+                   for call in (getattr(self, '_open_calls', None) or {}).values())
+
+    async def _release_held(self):
+        """Closes the sessions of earlier rounds' dendrites once no open call runs on them."""
+        held = getattr(self, '_held_dendrites', None) or []
+        keep = []
+        for d in held:
+            if self._carries_open_calls(d):
+                keep.append(d)
+            else:
+                await DendriteManager.close_session(d)
+        self._held_dendrites = keep
+
+    def _binary_round(self, uid_list, request_data=None):
+        """The uids this round's binary requests go to (neuron.query_binary, simulation mode): those whose replies said
+        they read the binary wire, while the hotkey they said it with still holds the uid. None with the option off."""
+        if not _binary(self) or (request_data or {}).get('engine_mode') == 'exchange':
+            return frozenset()
+        said = getattr(self, '_binary_uids', None) or {}
+        return frozenset(uid for uid, axon in zip(uid_list, self.metagraph.axons) if said.get(uid) == axon.hotkey)
+
+    def _note_wire(self, synapse_responses, request_data=None):
+        """Record the miners whose replies say they read the binary wire (this wire's VERSION, from the uid's own
+        agent), with their hotkey. Nothing with the option off."""
+        if not _binary(self) or (request_data or {}).get('engine_mode') == 'exchange':
+            return
+        said = getattr(self, '_binary_uids', None)
+        if said is None:
+            said = self._binary_uids = {}
+        hotkeys = dict(zip(self.metagraph.uids, (axon.hotkey for axon in self.metagraph.axons)))
+        for uid, synapse in synapse_responses.items():
+            response = getattr(synapse, 'response', None)
+            if (response is not None and getattr(response, 'wire', None) == wire.VERSION
+                    and response.agent_id == uid and uid in hotkeys):
+                said[uid] = hotkeys[uid]
+
     async def _round_dendrite(self):
         """The dendrite for this round. A new one every round by default, closing the old session first (otherwise
         bittensor's Dendrite.__del__ closes it without an event loop and warns that ClientSession.close was never
@@ -1252,18 +1636,26 @@ class QueryService:
         if reuse and d is not None and getattr(d, '_session', None) is not None and not d._session.closed:
             d.synapse_history.clear()
             return d
-        await DendriteManager.close_session(d)
+        if getattr(self, '_open_calls', None) and self._carries_open_calls(d):
+            # a call kept open (neuron.query_window) still runs on its session: closed once that call is settled
+            held = getattr(self, '_held_dendrites', None)
+            if held is None:
+                held = self._held_dendrites = []
+            held.append(d)
+        else:
+            await DendriteManager.close_session(d)
         self.dendrite = bt.Dendrite(wallet=self.wallet)
         return self.dendrite
 
-    def _pack_orders(self, synapse_responses, delays):
+    def _pack_orders(self, synapse_responses, delays, late=None):
         """neuron.orders_packed: delay the checked orders here, as the main process would (set_delays with its settings,
-        `delays`), and return them encoded for the simulator; the replies go back without their orders. An order the
-        wire cannot encode is left out and counted, as SimulationEngine.respond does. What is sent is counted here, with
-        the orders the cancels name, as forward.update_sent_stats counts it, since main never sees these orders."""
+        `delays`, and the round's late answers, `late`), and return them encoded for the simulator; the replies go back
+        without their orders. An order the wire cannot encode is left out and counted, as SimulationEngine.respond
+        does. What is sent is counted here, with the orders the cancels name, as forward.update_sent_stats counts it,
+        since main never sees these orders."""
         pack = msgpack.Packer(use_bin_type=True).pack
         parts, dropped = [], []
-        delayed = set_delays(delays, synapse_responses)
+        delayed = set_delays(delays, synapse_responses, late)
         sent, named = sent_counts(delayed)
         for response in delayed:
             for instruction in response.instructions:
@@ -1293,7 +1685,10 @@ class QueryService:
             if hasattr(self, 'metagraph'):
                 del self.metagraph
             if getattr(self, 'dendrite', None) is not None and not getattr(self.config.neuron, 'reuse_connections', False):
-                await DendriteManager.close_session(self.dendrite)
+                if not (getattr(self, '_open_calls', None) and self._carries_open_calls(self.dendrite)):
+                    await DendriteManager.close_session(self.dendrite)
+            if getattr(self, '_held_dendrites', None):
+                await self._release_held()
         except Exception as e:
             bt.logging.warning(f"_post_query_cleanup: {e}")
         bt.logging.info(f"[QPOST-PROFILE] deferred_cleanup={time.time()-_t:.3f}s")
@@ -1543,7 +1938,7 @@ class QueryService:
 
         while self.running:
             try:
-                message, _ = self.request_queue.receive(timeout=1.0)
+                message, _ = self.request_queue.receive(timeout=receive_timeout(self))
                 receive_time = time.time()
                 bt.logging.info(f"Received message at {receive_time}")
                 command = message.decode('utf-8')
@@ -1666,6 +2061,8 @@ class QueryService:
                 bt.logging.error(f"Error in main loop: {e}\n{traceback.format_exc()}")
                 bt.logging.error(traceback.format_exc())
 
+        for call in (getattr(self, '_open_calls', None) or {}).values():
+            call.task.cancel()
         self.cleanup()
 
     def cleanup(self):
@@ -1726,6 +2123,11 @@ def service_parser():
     parser.add_argument('--neuron.reuse_connections', action='store_true', default=False)
     # The requests are built here, so the prebuilt switch is read here too: the validator passes it on.
     parser.add_argument('--neuron.query_prebuilt', action='store_true', default=False)
+    # The requests are sent from here, so the binary wire's switch is read here too: the validator passes it on.
+    parser.add_argument('--neuron.query_binary', action='store_true', default=False)
+    # The calls are held here, so the late-answer queue's window and cap are read here: the validator passes them on.
+    parser.add_argument('--neuron.query_window', type=float, default=0.0)
+    parser.add_argument('--neuron.query_hard_cap', type=float, default=4.0)
     return parser
 
 

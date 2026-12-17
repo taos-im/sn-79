@@ -174,6 +174,38 @@ def shadow_enabled() -> bool:
         return False
 
 
+SERVICE_CLOCK_READ_EVERY_S = 60.0
+
+
+class ServiceClock:
+    """The service's reading of its replica against the clock (trade.stamps_ahead_of_clock), kept off the reward's
+    path.
+
+    The reading walks every stamp-keyed dict, so its cost grows with the history, not the book count, and read with
+    every score it delays each reward. A score ships the last reading; the walk runs after the scores are sent, at
+    most once per every_s; after a start, a re-INIT or a run change (reset) the next score reads at once, since that
+    is where a history can land on the wrong clock. A failed reading (None) waits for the interval like any other."""
+
+    def __init__(self, read, every_s: float = SERVICE_CLOCK_READ_EVERY_S, clock=None):
+        self._read = read
+        self._every = float(every_s)
+        self._clock = clock or time.monotonic
+        self.reading = None
+        self._at = None
+
+    def reset(self) -> None:
+        self.reading, self._at = None, None
+
+    def for_score(self):
+        if self._at is None:
+            self.reading, self._at = self._read(), self._clock()
+        return self.reading
+
+    def after_send(self) -> None:
+        if self._at is not None and self._clock() - self._at >= self._every:
+            self.reading, self._at = self._read(), self._clock()
+
+
 def cutover_enabled() -> bool:
     """Cutover mode: the scoring service computes rewards authoritatively and
     main adopts them (with per-interval fallback and periodic verification).
@@ -982,6 +1014,7 @@ def _shadow_child_main(sock, cores, parity_ns):
         held = None
         pending_save = None         # (expect_ts, path, light, mono_deadline)
         kept_legs = None            # the legs of a replica that alone runs them, across a re-INIT (0.6.8 D3)
+        kept_meta = None            # (lookback, effective_max_uids) of the replica that set them aside
         # the save is written by a forked copy, so the loop goes on applying and scoring while it writes
         writer = ForkedWriter()
 
@@ -1046,7 +1079,10 @@ def _shadow_child_main(sock, cores, parity_ns):
                                       debeta_pool_ema=pool_ema)
                 if getattr(shadow, "legs_here", False) and isinstance(result, dict):
                     result["legs"] = legs_report(shadow)
+                if isinstance(result, dict):
+                    result["clock"] = service_clock.for_score()
                 _send_frame(sock, ("scores", (s_ts, result, time.time() - t0)))
+                service_clock.after_send()
             except Exception as e:
                 import traceback
                 print(f"[SHADOW] scoring failed at ts={s_ts}: {e}\n{traceback.format_exc()}", flush=True)
@@ -1054,6 +1090,16 @@ def _shadow_child_main(sock, cores, parity_ns):
                     _send_frame(sock, ("scores_err", (s_ts, f"{type(e).__name__}: {e}")))
                 except Exception:
                     pass
+
+        def _read_clock():
+            from taos.im.validator.trade import stamps_ahead_of_clock
+            try:
+                return stamps_ahead_of_clock(shadow)
+            except Exception as e:
+                print(f"[SHADOW] clock reading failed: {type(e).__name__}: {e}", flush=True)
+                return None
+
+        service_clock = ServiceClock(_read_clock)
 
         def _apply_one(ts, raw):
             nonlocal applied, awaiting_score_at, last_applied_ts
@@ -1118,6 +1164,7 @@ def _shadow_child_main(sock, cores, parity_ns):
             elif kind == "init_done":
                 base_ts, knobs = payload
                 shadow = ShadowState(_rebuild_structs(init_parts), knobs)
+                service_clock.reset()
                 install_legs(shadow, kept_legs)
                 kept_legs = None
                 # Child-local loky sizing: score on the child's own cores (or a
@@ -1189,8 +1236,21 @@ def _shadow_child_main(sock, cores, parity_ns):
                     # triggered this shift, if main noticed the run change while handling it, follows the shift.
                     base_ts = -1
                     awaiting_score_at = None
+                    service_clock.reset()
                     _resolve_held(True)
                     print(f"[SHADOW] sim_start applied ({old_ts} -> {new_ts})", flush=True)
+                elif kept_legs and kept_meta is not None:
+                    # A layout change's re-INIT drops the state before the run change reaches the service: the legs
+                    # held aside take the run change here, or they go back in at the INIT on the previous run's clock
+                    # and book ids.
+                    from taos.im.validator.trade import shift_kept_legs
+                    kept_legs = shift_kept_legs(
+                        kept_legs, old_ts, new_ts,
+                        lookback=kept_meta[0],
+                        effective_max_uids=kept_meta[1],
+                        book_changes=_book_changes,
+                    )
+                    print(f"[SHADOW] sim_start applied to the legs held aside ({old_ts} -> {new_ts})", flush=True)
             elif kind == "resets":
                 if shadow is not None:
                     from taos.im.validator.trade import reset_agent_histories
@@ -1199,6 +1259,8 @@ def _shadow_child_main(sock, cores, parity_ns):
                         reset_agent_histories(shadow, uid, book_ids)
                     print(f"[SHADOW] resets applied: {payload}", flush=True)
             elif kind == "reinit":
+                if shadow is not None and getattr(shadow, "legs_here", False):
+                    kept_meta = (shadow.config.scoring.kappa.lookback, shadow.effective_max_uids)
                 kept_legs = set_aside_legs(shadow) or kept_legs
                 shadow = None
                 base_ts = None

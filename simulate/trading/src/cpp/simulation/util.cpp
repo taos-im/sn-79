@@ -12,6 +12,8 @@
 #include <fmt/core.h>
 
 #include <charconv>
+#include <limits>
+#include <utility>
 
 //-------------------------------------------------------------------------
 
@@ -330,6 +332,53 @@ bool answersState(const msgpack::object& answer, Timestamp published)
         return v.as<uint64_t>() == static_cast<uint64_t>(published);
     }
     return true;
+}
+
+//-------------------------------------------------------------------------
+
+LateStates readLateStates(const msgpack::object& batch)
+{
+    if (batch.type != msgpack::type::MAP) return {};
+    const msgpack::object* late{};
+    for (const auto& [k, v] : batch.via.map) {
+        if (k.type == msgpack::type::STR && k.as<std::string_view>() == "late") late = &v;
+    }
+    if (late == nullptr || late->type != msgpack::type::MAP) return {};
+    LateStates states;
+    for (const auto& [agent, state] : late->via.map) {
+        // Both checked before either is converted, so an entry that cannot be read is skipped, not thrown on.
+        const bool readable = agent.type == msgpack::type::POSITIVE_INTEGER
+            && std::cmp_less_equal(agent.via.u64, std::numeric_limits<AgentId>::max())
+            && state.type == msgpack::type::POSITIVE_INTEGER;
+        if (readable) states.insert_or_assign(static_cast<AgentId>(agent.via.u64), Timestamp{state.via.u64});
+    }
+    return states;
+}
+
+//-------------------------------------------------------------------------
+
+namespace
+{
+
+[[nodiscard]] bool marksExternal(const msgpack::object& item) noexcept
+{
+    if (item.type != msgpack::type::MAP) return false;
+    for (const auto& [k, val] : item.via.map) {
+        const auto named = k.type == msgpack::type::STR
+            && std::string_view{k.via.str.ptr, k.via.str.size} == "external";
+        if (named) return val.type == msgpack::type::BOOLEAN && val.via.boolean;
+    }
+    return false;
+}
+
+}  // namespace
+
+void tagLateAnswer(const msgpack::object& item, const Message::Ptr& instruction, const LateStates& late)
+{
+    if (late.empty() || marksExternal(item)) return;
+    const auto envelope = std::dynamic_pointer_cast<DistributedAgentResponsePayload>(instruction->payload);
+    if (envelope == nullptr) return;
+    if (const auto it = late.find(envelope->agentId); it != late.end()) envelope->lateState = it->second;
 }
 
 //-------------------------------------------------------------------------

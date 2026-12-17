@@ -41,7 +41,7 @@ if __name__ != "__mp_main__":
     import bittensor as bt
 
     from taos.common.neurons.miner import BaseMinerNeuron
-    from taos.im.protocol import FinanceEventNotification, MarketSimulationStateUpdate
+    from taos.im.protocol import FinanceEventNotification, MarketSimulationStateUpdate, wire
     from taos.im.protocol.gentrx import GenTRXAssignment
 
     # taos.im.protocol.exchange ships in the public release from 0.6.0, but may be absent on older
@@ -74,6 +74,13 @@ if __name__ != "__mp_main__":
         """
         def __init__(self, config=None):
             super().__init__(config=config)
+            # The binary wire (taos.im.protocol.wire): requests as msgpack bodies on their own route, the same state as
+            # the JSON route's. Replies say the miner reads it, and a validator that sends it does so from the next
+            # round. --neuron.no_binary_wire serves JSON only.
+            self.binary_wire = not getattr(self.config.neuron, "no_binary_wire", False)
+            if self.binary_wire:
+                wire.serve(self.axon, self.handle_binary, blacklist_fn=self.blacklist_forward,
+                           priority_fn=self.priority_forward, lazy=lambda: self.config.agent.params.lazy_load)
             # Exchange handler — required when running in exchange mode. Public
             # release omits taos.im.protocol.exchange, so this attach is gated
             # on the real ExchangeStateUpdate being importable; sim-only public
@@ -360,10 +367,21 @@ if __name__ != "__mp_main__":
             except Exception as e:
                 bt.logging.error(f"Agent handle error: {e}\n{traceback.format_exc()}")
                 raise
+            if self.binary_wire and synapse.response is not None:
+                synapse.response.wire = wire.VERSION
             start = time.time()
             compressed = synapse.clear_inputs().compress()
             bt.logging.debug(f"Compressed ({time.time() - start}s)")
             return compressed or synapse
+
+        def handle_binary(self, synapse: MarketSimulationStateUpdate):
+            """The binary route's forward: the state arrives decoded as forward's after decompress, and the agent's
+            response goes back as the route's reply."""
+            try:
+                return self.agent.handle(synapse)
+            except Exception as e:
+                bt.logging.error(f"Agent handle error: {e}\n{traceback.format_exc()}")
+                raise
 
         def blacklist_forward(
             self, synapse: MarketSimulationStateUpdate

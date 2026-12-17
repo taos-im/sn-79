@@ -1,0 +1,54 @@
+{
+ "note": "the data service's own receipts, made with the TEST seed 0x11*32, never a host key",
+ "receipt_key": {
+  "keys": [
+   {
+    "id": "5DtDLm5rQHShDqojQpsvcN8tRXHVFaecfDoRet1SU6BFD9Fi",
+    "public_key": "0x50780547322a1ceba67ea8c552c9bc6c686f8698ac9a8cafab7cd15a1db19859",
+    "current": true
+   }
+  ]
+ },
+ "orders": [
+  {
+   "queued": {
+    "type": "PLACE_ORDER_LIMIT",
+    "payload": {
+     "bookId": 7
+    },
+    "agentId": 3,
+    "delay": 0,
+    "_order_id": "o-1",
+    "_meta": {
+     "hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "signature": "0xabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+     "batch_index": 1
+    },
+    "receivedNs": 1796976000000000000,
+    "deadlineNs": 1796976030000000000,
+    "receiptKeyId": "5DtDLm5rQHShDqojQpsvcN8tRXHVFaecfDoRet1SU6BFD9Fi",
+    "receiptSig": "0xc4884b890af9ef57a183c47b8f1c6f5193110070f463a997945d283c6901d23cc13da47e075863006b8540b2b73e9b5b4fb779cb8fe995c3e3846f6adbf62184"
+   },
+   "text": "MVTRX receipt\nkey: 5DtDLm5rQHShDqojQpsvcN8tRXHVFaecfDoRet1SU6BFD9Fi\nagent: 3\norder: o-1\nsignature: 0xabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\nindex: 1\nreceived: 1796976000000000000\ndeadline: 1796976030000000000"
+  },
+  {
+   "queued": {
+    "type": "CANCEL_ORDERS",
+    "payload": {
+     "bookId": 7
+    },
+    "agentId": 3,
+    "delay": 0,
+    "_meta": {
+     "hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "signature": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    "receivedNs": 1796976000000000001,
+    "deadlineNs": 1796976030000000001,
+    "receiptKeyId": "5DtDLm5rQHShDqojQpsvcN8tRXHVFaecfDoRet1SU6BFD9Fi",
+    "receiptSig": "0x9238e25cf4dfc532222cc7df60aa8fbe07ac53b1b142fd2ddc8441032831be1e14d40665cd9049e185a5f9cab3d94243e5d80666c21d1d726fbe69e502fb728a"
+   },
+   "text": "MVTRX receipt\nkey: 5DtDLm5rQHShDqojQpsvcN8tRXHVFaecfDoRet1SU6BFD9Fi\nagent: 3\norder: \nsignature: 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\nindex: 0\nreceived: 1796976000000000001\ndeadline: 1796976030000000001"
+  }
+ ]
+}

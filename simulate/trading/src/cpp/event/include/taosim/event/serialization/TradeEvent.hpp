@@ -52,7 +52,8 @@ struct pack<taosim::event::TradeEvent>
         msgpack::packer<Stream>& o, const taosim::event::TradeEvent& v) const
     {
         if constexpr (std::same_as<Stream, taosim::serialization::HumanReadableStream>) {
-            o.pack_map(19);
+            const auto* remaining = v.trade->publishedRemaining();
+            o.pack_map(remaining ? 21 : 19);
 
             o.pack("y");
             o.pack("t");
@@ -110,6 +111,14 @@ struct pack<taosim::event::TradeEvent>
 
             o.pack("Toi");
             o.pack(v.ctx.aggressingOriginatingOrderId);
+
+            if (remaining) {
+                o.pack("Tr");
+                o.pack(*remaining->aggressing);
+
+                o.pack("Mr");
+                o.pack(*remaining->resting);
+            }
         }
         else if constexpr (std::same_as<Stream, taosim::serialization::BinaryStream>) {
             o.pack_map(3);

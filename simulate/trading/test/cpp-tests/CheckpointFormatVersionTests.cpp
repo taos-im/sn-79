@@ -185,6 +185,61 @@ TEST(CheckpointFormat, AMultiAssetCheckpointDeclaresTheFormatAndRoundTrips)
     }
 }
 
+// Each book's published-event count ('k') is checkpointed under tradeRemaining, so a resumed engine continues it and
+// readers keeping books see no gap; without the switch the checkpoint carries none and the count starts again.
+TEST(CheckpointFormat, AMultiAssetResumeContinuesEachBooksEventCount)
+{
+    struct Reset { ~Reset() { Trade::packRemaining = false; } } reset;  // run() sets it for the process
+    auto resumedCounts = [](const fs::path& ckpt) {
+        std::vector<uint64_t> counts;
+        const auto resumed = Orchestrator::fromCheckpoint(ckpt.string());
+        for (const auto& sim : resumed->checkpointBlocks()) {
+            for (const auto& [bookId, signals] : sim->exchange()->signals()) {
+                counts.push_back(signals->publishedEvents);
+            }
+        }
+        std::ranges::sort(counts);
+        return counts;
+    };
+    auto storedCounts = [](const fs::path& ckpt) {
+        std::vector<uint64_t> counts;
+        for (const auto& entry : fs::directory_iterator{ckpt}) {
+            if (!entry.is_regular_file() || entry.path() == commonFile(ckpt)
+                || entry.path().extension() != taosim::checkpoint::CheckpointManager::s_fileExtension) {
+                continue;
+            }
+            const auto bytes = readBytes(entry.path());
+            const auto block = msgpack::unpack(bytes.data(), bytes.size());
+            const auto exchange = taosim::serialization::msgpackFindMapObj(block.get(), "exchange");
+            if (!exchange) continue;
+            if (const auto section = taosim::serialization::msgpackFindMapObj(exchange->get(), "publishedEvents")) {
+                for (const auto& kv : section->get().via.map) counts.push_back(kv.val.as<uint64_t>());
+            }
+        }
+        std::ranges::sort(counts);
+        return counts;
+    };
+    for (const bool remaining : {false, true}) {
+        SCOPED_TRACE(remaining ? "tradeRemaining" : "off");
+        const MultiAssetRun run{remaining ? "count-on" : "count-off",
+                                {.extraAttrs = remaining ? R"(tradeRemaining="1")" : ""}};
+        run.build()->run();
+        const auto ckpt = run.latestCheckpoint();
+        ASSERT_FALSE(ckpt.empty()) << "the run wrote no checkpoint";
+        const auto stored = storedCounts(ckpt);
+        const auto resumed = resumedCounts(ckpt);
+        if (remaining) {
+            ASSERT_EQ(stored.size(), resumed.size()) << "every book's count is stored";
+            ASSERT_GT(stored.back(), 0u) << "the run published no events before its checkpoint";
+            EXPECT_EQ(resumed, stored);
+        }
+        else {
+            EXPECT_TRUE(stored.empty()) << "a checkpoint without the switch is as before";
+            EXPECT_TRUE(std::ranges::all_of(resumed, [](uint64_t c) { return c == 0; }));
+        }
+    }
+}
+
 TEST(CheckpointFormat, AMultiAssetCheckpointWithoutTheKeysLoadsExactlyAsWithThem)
 {
     const MultiAssetRun run{"format-legacy"};

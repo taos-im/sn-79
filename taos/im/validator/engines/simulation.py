@@ -60,8 +60,10 @@ from taos.im.protocol import MarketSimulationStateUpdate
 from taos.im.protocol.simulator import PackedOrders, pack_batch
 from taos.im.validator.fundamental import stamp as stamp_fundamental
 from taos.im.validator.kept_accounts import fill_accounts
+from taos.im.validator import engine_handshake
 from taos.im.validator import levers
 from taos.im.validator import queued_orders
+from taos.im.validator import receipts
 from taos.im.validator.multiasset_state import flatten_multiasset_state
 
 if TYPE_CHECKING:
@@ -341,7 +343,8 @@ class SimulationEngine(MarketEngine):
         """
         receive_start = time.time()
         self._answering_ts = None
-        raw_bytes = await self._recv_bytes()
+        self._answering_nonce = None
+        raw_bytes = await self._next_state_bytes()
         _hook = self._on_state_bytes
         if _hook is not None:
             try:
@@ -358,7 +361,8 @@ class SimulationEngine(MarketEngine):
         # returns an EMPTY response and silently drops that step's miner orders.
         for _attempt in range(8):
             try:
-                raw_dict = msgpack.unpackb(raw_bytes, raw=False, use_list=True, strict_map_key=False)
+                nonce, body = engine_handshake.split(raw_bytes)
+                raw_dict = msgpack.unpackb(body, raw=False, use_list=True, strict_map_key=False)
                 break
             except (ValueError, TypeError, msgpack.UnpackValueError):
                 if _attempt == 7:
@@ -366,7 +370,10 @@ class SimulationEngine(MarketEngine):
                 await asyncio.sleep(0.005 * (2 ** _attempt))
                 raw_bytes = await self._recv_bytes_shm_only(raw_bytes)
         _q4_t_unpack = time.time()
+        # the state's own msgpack is what the capture and the scoring shadow read, as before the header
+        raw_bytes = body
         self._answering_ts = answered_timestamp(raw_dict)
+        self._answering_nonce = engine_handshake.answering_nonce(nonce, raw_dict)
         # Multi-asset runs publish a composed request; flatten it to the single-market
         # shape (canonical book ids are globally unique, so the merge is lossless) and
         # keep the per-realization metadata for log-dir-scoped consumers.
@@ -469,6 +476,8 @@ class SimulationEngine(MarketEngine):
         if not url:
             return []
         fetch_url = f"{url.rstrip('/')}/api/v1/orders/pending"
+        # the service's receipt on each order, checked before the order's _meta is read (receipts.py)
+        receipt_check = receipts.check_for(self, getattr(self.config, 'simulation', None))
 
         try:
             import aiohttp
@@ -485,6 +494,8 @@ class SimulationEngine(MarketEngine):
                         )
                         return []
                     orders = await resp.json()
+                if orders:
+                    await receipt_check.ensure_keys(session, url, orders, time.monotonic(), timeout=timeout)
         except Exception as exc:
             logger.debug(f"_fetch_external_orders: {exc}")
             return []
@@ -504,7 +515,11 @@ class SimulationEngine(MarketEngine):
         # lose every order of the fetch, neither placed nor refused.
         for order in orders:
             try:
-                translated, reason = self._recheck_external_order(order, ExchangeEngine, v, bm_by_uid, now_ms)
+                refused = receipt_check.admit(order) if isinstance(order, dict) else None
+                if refused:
+                    translated, reason = None, refused
+                else:
+                    translated, reason = self._recheck_external_order(order, ExchangeEngine, v, bm_by_uid, now_ms)
             except Exception as exc:
                 translated, reason = None, f"malformed order: {exc.__class__.__name__}: {exc}"
             if translated is None:
@@ -684,7 +699,11 @@ class SimulationEngine(MarketEngine):
                     packed = msgpack.packb(response, use_bin_type=True)
                 except (OverflowError, ValueError, TypeError) as exc:
                     packed = self._pack_dropping_unencodable(response, exc)
+            nonce = getattr(self, "_answering_nonce", None)
+            if nonce is not None:
+                packed = engine_handshake.header(nonce) + packed
             self._send_bytes(packed)
+            self._engine_handshake().done(nonce, len(packed))
         except Exception as exc:
             logger.error(f"SimulationEngine.respond error: {exc}")
 
@@ -2229,6 +2248,58 @@ class SimulationEngine(MarketEngine):
             finally:
                 shm.close_fd()
         return await loop.run_in_executor(None, _read)
+
+    def _engine_handshake(self) -> "engine_handshake.Handshake":
+        handshake = getattr(self, "_handshake", None)
+        if handshake is None:
+            handshake = self._handshake = engine_handshake.Handshake()
+        return handshake
+
+    async def _next_state_bytes(self) -> bytes:
+        """The next state to answer. A state the engine sent again after its answer was written is answered at
+        once by re-sending that answer's frame, and read past, so it is not queried, accounted or answered twice. One
+        sent again before its answer was written (the answer failed, or was never made) is handed on again, so a failed
+        answer cannot stall the run on the engine's resends."""
+        handshake = self._engine_handshake()
+        while True:
+            raw_bytes = await self._recv_bytes()
+            nonce, _ = engine_handshake.split(raw_bytes)
+            verdict = handshake.classify(nonce)
+            if verdict in ("new", "retry"):
+                if verdict == "retry":
+                    import bittensor as bt
+                    handshake.retried += 1
+                    bt.logging.warning(
+                        f"[HANDSHAKE] state epoch={nonce[0]} seq={nonce[1]} sent again before its answer was written: "
+                        f"answered afresh ({handshake.retried} so far)"
+                    )
+                handshake.begin(nonce)
+                return raw_bytes
+            import bittensor as bt
+            if verdict == "repeat":
+                sent = self._resend_answer(handshake.answer_size)
+                handshake.reanswered += 1
+                bt.logging.warning(
+                    f"[HANDSHAKE] state epoch={nonce[0]} seq={nonce[1]} sent again: "
+                    f"{'answered again' if sent else 'not answered again (the response queue stayed full)'} "
+                    f"from the answer already written ({handshake.reanswered} so far)"
+                )
+
+    def _resend_answer(self, size: int) -> bool:
+        """Signal the answer already in /responses again. Bounded at a second: the queue holds one frame, and a
+        frame the engine has not read means it already has an answer."""
+        import posix_ipc as _posix_ipc
+
+        mq_res = _posix_ipc.MessageQueue(
+            _ipc_name("taosim-res"), flags=_posix_ipc.O_CREAT, max_messages=1, max_message_size=8
+        )
+        try:
+            mq_res.send(int(size).to_bytes(8, byteorder="little"), timeout=1.0)
+            return True
+        except _posix_ipc.BusyError:
+            return False
+        finally:
+            mq_res.close()
 
     def _send_bytes(self, data: bytes) -> None:
         """

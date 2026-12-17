@@ -123,4 +123,4 @@
 - `size_t` should be used for unsigned size types, `ptrdiff_t` for signed ones. Prefer signed sizes as per the entry regarding `std::ssize`. `std::byte` is off-limits due to poor codegen potential; use `uint8_t` (or plain `char` as, e.g., msgpack uses) instead.
 - Conditional statements and loops should always have curly braces around the body that should also be indented. Early returns for conditional statements are an exception to this rule, provided the expression is simple enough.
 - Use `std::decay_t` judiciously. Typically, `std::remove_cvref_t` is what you need.
-- 
+- Complex boolean statements should be decomposed into logical parts and given readable names prior to performing conditional logic with them

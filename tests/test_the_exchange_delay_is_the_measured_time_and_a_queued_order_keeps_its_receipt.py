@@ -154,12 +154,12 @@ def test_the_drain_counts_what_it_handed_over_for_the_gauges(monkeypatch):
     monkeypatch.setattr(D, "max_instruction_delay_ns", lambda config: 600 * S)
     e = _engine(validator=_validator())
     e._drain_external_orders()
-    assert e.queued_order_counts == {"drained": 0, "unstamped": 0, "late": 0, "restamped": 0, "delay_max_ns": 0}
+    assert e.queued_order_counts == {"drained": 0, "unstamped": 0, "late": 0, "restamped": 0, "delay_max_ns": 0, "refused_deadline": 0}
     e._external_buffer = [{"agentId": 7, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 3007 * S},
                           {"agentId": 8, "type": "CANCEL_ORDERS", "payload": {}},
                           {"agentId": 9, "type": "PLACE_ORDER_LIMIT", "payload": {}, "receivedNs": 3002 * S}]
     e._drain_external_orders()
-    assert e.queued_order_counts == {"drained": 3, "unstamped": 1, "late": 0, "restamped": 1, "delay_max_ns": 10 * S}, "the unstamped cancel is re-stamped at this open, the back"
+    assert e.queued_order_counts == {"drained": 3, "unstamped": 1, "late": 0, "restamped": 1, "delay_max_ns": 10 * S, "refused_deadline": 0}, "the unstamped cancel is re-stamped at this open, the back"
 
 
 def test_a_receipt_the_poller_buffered_after_its_drain_keeps_its_phase_in_the_round_it_arrived_in(monkeypatch):
@@ -177,7 +177,7 @@ def test_a_receipt_the_poller_buffered_after_its_drain_keeps_its_phase_in_the_ro
     assert out[0]["delay"] == 5 * S + 500_000_000, "received in the round that opened at 100 s: its phase there, not 0"
     assert out[1]["delay"] == 3 * S, "received in the round that opened at 106 s: its phase there"
     assert out[2]["delay"] == 6 * S, "older than every kept open: re-stamped at this open, the back of the round, never the head"
-    assert e.queued_order_counts == {"drained": 3, "unstamped": 0, "late": 2, "restamped": 1, "delay_max_ns": 6 * S}
+    assert e.queued_order_counts == {"drained": 3, "unstamped": 0, "late": 2, "restamped": 1, "delay_max_ns": 6 * S, "refused_deadline": 0}
     assert list(e._round_opens) == [100 * S, 106 * S, 112 * S]
 
 

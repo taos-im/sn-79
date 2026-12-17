@@ -376,6 +376,32 @@ TEST(SLTPContainerTest, DispatchPayloadIsCorrect)
     EXPECT_EQ(d.observedPrice, 180_dec);
 }
 
+// ONE CLOSE THAT CANNOT BE MADE DOES NOT END THE WALK: a dispatch that threw left the triggers after it in the range
+// unfired, and the throw reached the instruction whose trade moved the price.
+TEST(SLTPContainerTest, AFailedCloseDoesNotStopTheClosesAfterIt)
+{
+    SLTPContainer container;
+    container.resize(1);
+    std::vector<OrderID> closed;
+    container.setDispatch([&](const SLTPEntry& entry, decimal_t) {
+        if (entry.originatingOrderId == 1) throw std::runtime_error{"the first close fails"};
+        closed.push_back(entry.originatingOrderId);
+    });
+    for (const OrderID orderId : {OrderID{1}, OrderID{2}}) {
+        container.onOrderCreated({
+            .orderId = orderId, .bookId = 0, .agentId = static_cast<AgentId>(orderId),
+            .originatingSide = OrderDirection::BUY, .volume = 1_dec, .leverage = 0_dec, .stopLoss = DEC(-0.05)});
+        container.onOrderTrade({
+            .bookId = 0, .originatingOrderId = orderId, .agentId = static_cast<AgentId>(orderId),
+            .side = OrderDirection::BUY, .fillPrice = 200_dec + decimal_t{static_cast<int>(orderId)},
+            .filledVolume = 1_dec});
+    }
+
+    container.onPriceUpdate(0, 200_dec);
+    EXPECT_NO_THROW(container.onPriceUpdate(0, 180_dec)) << "a failed close reached the trade that moved the price";
+    EXPECT_EQ(closed, std::vector<OrderID>{2}) << "the close after the failed one did not fire";
+}
+
 //-------------------------------------------------------------------------
 // Partial fills create independent triggers at different prices
 //-------------------------------------------------------------------------

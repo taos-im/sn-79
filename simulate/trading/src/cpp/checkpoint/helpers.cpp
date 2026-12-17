@@ -455,6 +455,14 @@ static void setupExchange(const msgpack::object& o, Simulation& simu, size_t blo
         else if (key == "bookTradeStats") {
             val.convert(simu.exchange()->bookTradeStats());
         }
+        else if (key == "publishedEvents" && val.type == msgpack::type::MAP) {
+            // Into the existing signals, as "signals" is; absent in a checkpoint written without tradeRemaining.
+            auto& signalsMap = simu.exchange()->signals();
+            for (const auto& [bookKey, count] : val.via.map) {
+                const auto it = signalsMap.find(bookKey.as<BookId>());
+                if (it != signalsMap.end() && it->second) count.convert(it->second->publishedEvents);
+            }
+        }
         else if (key == "sltpContainer") {
             // Restore the per-book trigger state in place; the container's
             // runtime wiring was already established during fromConfig and is

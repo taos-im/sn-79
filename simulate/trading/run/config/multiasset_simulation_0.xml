@@ -1,12 +1,16 @@
 <!--
   THE PUBLISHED DEFAULT LAYOUT from 0.6.9, four classes of 96 books: six realizations each of simulation_0 (books
   0-95), simulation_1 (96-191), simulation_2 (192-287) and simulation_3 (288-383), sixteen books each, 384 in all; the
-  layout run_validator.sh runs by default. simulation_2.xml and simulation_3.xml are on the finest price grid, so they
-  come last. Book ids run consecutively across the realizations and the coarsest grid comes first, as every layout must.
+  layout run_validator.sh runs by default. simulation_0.xml prices at two decimals, simulation_1.xml at three, and
+  simulation_2.xml and simulation_3.xml at four, the finest grid, so they come last. Book ids run consecutively across
+  the realizations and the coarsest grid comes first, as every layout must.
   When a validator moves from 0.6.8's layout (four realizations each, 64 books a class) to this one, simulation_2 grows
   in place: it keeps its first 64 books' records in order (its ids shift with the classes before it) and its added 32
   books start empty. simulation_0, simulation_1 and simulation_3 change market, because 0.6.9 lowers their fee caps,
   so they start fresh on the new layout with their standing carried over the first lookback.
+  When a validator moves from simulation_1's two-decimal grid to its three-decimal one, simulation_1 changes market:
+  at the first fresh run on the new file its 96 books start fresh and its standing is carried over the first lookback,
+  while the other three classes keep their books. A run resumed from a checkpoint keeps the grid it started on.
 -->
 <MultiAssetSimulation
     traceTime="1"

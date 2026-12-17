@@ -25,6 +25,8 @@ struct BookSignals
     UnsyncSignal<void(OrderID, taosim::decimal_t)> cancel;
     UnsyncSignal<void(LimitOrder::Ptr, taosim::decimal_t, BookId)> cancelOrderDetails;
     UnsyncSignal<void(LimitOrder::Ptr, BookId)> unregister;
+    // A resting remainder set to zero without a trade (no reservation left behind it), with the volume it held.
+    UnsyncSignal<void(LimitOrder::Ptr, taosim::decimal_t, BookId)> ghost;
     UnsyncSignal<void(const taosim::book::Book*)> L2;
 };
 

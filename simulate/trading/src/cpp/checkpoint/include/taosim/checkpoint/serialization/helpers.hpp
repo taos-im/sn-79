@@ -113,7 +113,7 @@ void packExchange(auto& o, const Simulation& simulation)
     // MUST match the number of key/value pairs packed below: an under-count makes
     // the trailing entries bleed into the PARENT block map, displacing its
     // messageQueue key — every checkpoint written that way fails to restore.
-    o.pack_map(14);
+    o.pack_map(14 + Trade::packRemaining);
 
     o.pack("accounts");
     o.pack(exch->accounts());
@@ -156,6 +156,16 @@ void packExchange(auto& o, const Simulation& simulation)
 
     o.pack("sltpContainer");
     o.pack(exch->sltpContainer());
+
+    // Each book's 'k' (tradeRemaining), so a resumed engine continues it and readers keeping books see no gap.
+    if (Trade::packRemaining) {
+        o.pack("publishedEvents");
+        o.pack_map(exch->signals().size());
+        for (const auto& [bookId, signals] : exch->signals()) {
+            o.pack(bookId);
+            o.pack(signals->publishedEvents);
+        }
+    }
 }
 
 //-------------------------------------------------------------------------

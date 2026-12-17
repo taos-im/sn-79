@@ -12,6 +12,8 @@
 
 #include <fmt/format.h>
 
+#include <optional>
+
 //-------------------------------------------------------------------------
 // fmt-based emission of the L3 event-log lines, replacing the rapidjson path
 // (L3Serialize + json2str) on the hot logging path: no rapidjson Documents, no
@@ -28,13 +30,14 @@ namespace taosim::l3fmt
 
 // One overload per L3LogEvent alternative. `bookIdCanon` replaces the log
 // context's local book id (the logger's canonicalization); `eventId` is the
-// trailing "k" member.
+// trailing "k" member. `lateState`, the event's, is the "late" member just
+// before it on an order, cancel or instruction line, written only when set.
 void formatItem(
     fmt::memory_buffer& out, const OrderWithLogContext& item,
-    BookId bookIdCanon, uint64_t eventId);
+    BookId bookIdCanon, uint64_t eventId, std::optional<Timestamp> lateState = {});
 void formatItem(
     fmt::memory_buffer& out, const CancellationWithLogContext& item,
-    BookId bookIdCanon, uint64_t eventId);
+    BookId bookIdCanon, uint64_t eventId, std::optional<Timestamp> lateState = {});
 void formatItem(
     fmt::memory_buffer& out, const TradeWithLogContext& item,
     BookId bookIdCanon, uint64_t eventId);
@@ -42,7 +45,8 @@ void formatItem(
     fmt::memory_buffer& out, const AgentResetLogContext& item,
     BookId bookIdCanon, uint64_t eventId);
 void formatItem(
-    fmt::memory_buffer& out, const taosim::InstructionLogContext& item, uint64_t eventId);
+    fmt::memory_buffer& out, const taosim::InstructionLogContext& item, uint64_t eventId,
+    std::optional<Timestamp> lateState = {});
 
 }  // namespace taosim::l3fmt
 

@@ -1200,6 +1200,35 @@ TEST(BandStopsACrossingOrder, ACrossingBuyWithEveryAskBeyondTheBandIsRefusedForT
     EXPECT_EQ(t.check(OrderDirection::BUY, 1_dec, 295_dec), OrderErrorCode::VALID) << "a buy that does not cross rests";
 }
 
+// A REFUSAL FOR THE BAND COUNTS TOWARDS ITS RELEASE, whoever is refused. The band widens once a book has refused for
+// bandReleaseAfter with no print, so a book a band-width from where its agents trade can print again; only matching
+// noted a refusal, and a miner's order is refused before matching, so a book only miners crossed never released.
+TEST(BandStopsACrossingOrder, AMinersRefusalForTheBandCountsTowardsItsRelease)
+{
+    BandStopsACrossingOrder t{0.02, 290_dec};
+    t.sim.simulation->time().current = Timestamp{1'000'000'000};
+    const auto later = Timestamp{1'000'000'000} + t.sim.exchange->config().parameters().bandReleaseAfter;
+    ASSERT_DOUBLE_EQ(t.sim.book->effectiveBand(later), 0.02);
+
+    ASSERT_EQ(t.check(OrderDirection::BUY, 1_dec, 305_dec), OrderErrorCode::PRICE_BAND);
+    EXPECT_GT(t.sim.book->effectiveBand(later), 0.02) << "the refusal did not count towards the band's release";
+}
+
+TEST(BandStopsACrossingOrder, AFillOrKillTheBandStopsCountsTowardsItsRelease)
+{
+    // Band 2 per cent around 300: edge 306. A FOK buy of 5 at 307 needs the ask at 307, past the edge.
+    BandStopsACrossingOrder t{0.02, 300_dec};
+    t.sim.simulation->time().current = Timestamp{1'000'000'000};
+    const auto later = Timestamp{1'000'000'000} + t.sim.exchange->config().parameters().bandReleaseAfter;
+    const auto payload = MessagePayload::create<PlaceOrderLimitPayload>(
+        OrderDirection::BUY, 5_dec, 307_dec, 0_dec, SimSetup::bookId, Currency::BASE,
+        std::nullopt, false, TimeInForce::FOK, std::nullopt, STPFlag::CO);
+    ASSERT_NE(
+        t.sim.exchange->clearingManager().handleOrder(LimitOrderDesc{.agentId = t.miner, .payload = payload}).ec,
+        OrderErrorCode::VALID);
+    EXPECT_GT(t.sim.book->effectiveBand(later), 0.02) << "the band's refusal of the FOK did not count";
+}
+
 TEST(BandStopsACrossingOrder, ACrossingSellWithEveryBidBeyondTheBandIsRefusedForTheBand)
 {
     // Band 2 per cent around 310: edge 303.8, the best bid 297.

@@ -62,5 +62,7 @@ def test_receive_forgets_the_last_state_before_it_reads_the_next():
     import inspect
 
     src = inspect.getsource(SimulationEngine.receive)
-    assert src.index("self._answering_ts = None") < src.index("raw_bytes = await self._recv_bytes()")
+    read = src.index("raw_bytes = await self._next_state_bytes()")
+    assert src.index("self._answering_ts = None") < read
+    assert src.index("self._answering_nonce = None") < read, "the nonce is forgotten too"
     assert src.index("self._answering_ts = answered_timestamp(raw_dict)") < src.index("flatten_multiasset_state(")

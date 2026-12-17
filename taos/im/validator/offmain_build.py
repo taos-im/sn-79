@@ -26,7 +26,7 @@ import time
 
 import msgpack
 
-from taos.im.validator import levers
+from taos.im.validator import engine_handshake, levers
 
 LEVER = "offmain_build"
 COMMAND = "offmain_state"
@@ -174,7 +174,9 @@ class Builder:
             except Exception:
                 break
             try:
-                raw = msgpack.unpackb(data, raw=False, use_list=True, strict_map_key=False)
+                # the engine's nonce header, when there is one, is not the state's (engine_handshake)
+                raw = msgpack.unpackb(engine_handshake.split(data)[1], raw=False, use_list=True,
+                                      strict_map_key=False)
                 flat, _ = flatten_multiasset_state(raw)
                 break
             except (ValueError, TypeError, msgpack.UnpackValueError):

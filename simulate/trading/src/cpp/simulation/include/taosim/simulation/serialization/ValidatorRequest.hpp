@@ -17,9 +17,14 @@
 #include <boost/algorithm/string.hpp>
 #include <msgpack.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
+#include <set>
 
 #include <source_location>
+#include <utility>
 
 //-------------------------------------------------------------------------
 
@@ -39,7 +44,81 @@ struct ValidatorRequest
 {
     std::span<const std::unique_ptr<Simulation>> simulations;
     std::filesystem::path logDir;
+    // Every level with every order, each book marked 'w': the state a validator keeping books from the events
+    // starts from (fullDepthFirstState).
+    bool fullDepth{};
+    // Books listed whole this once, marked 'w' (canonical ids): asked in the validator's answer ("fullDepthBooks").
+    std::set<BookId> fullDepthBooks{};
+    // Every N-th publish each book carries 'h', the validator's book checksum computed here (0: never), over the best
+    // checksumDepth price levels a side ('hd'; 0: every order).
+    uint64_t publishIndex{};
+    uint32_t checksumEvery{};
+    uint32_t checksumDepth{21};
 };
+
+// The answer's "fullDepthBooks": canonical book ids. Anything else is ignored, so a malformed request costs no orders.
+inline void readFullDepthBooks(const msgpack::object& v, std::set<BookId>& books)
+{
+    if (v.type != msgpack::type::ARRAY) return;
+    for (const auto& b : v.via.array) {
+        if (b.type == msgpack::type::POSITIVE_INTEGER && b.via.u64 <= std::numeric_limits<BookId>::max()) {
+            books.insert(static_cast<BookId>(b.via.u64));
+        }
+    }
+}
+
+// A decimal in units of 1e-8 as llround(double * 1e8) gives them, which is what the validator and miners hash. Integer
+// arithmetic where that provably agrees: a positive value with at most 8 decimals and under 2^50 units, where the
+// double path errs by under a quarter of a unit. The double path otherwise; a decimal-to-double conversion per order
+// was most of the checksum's cost.
+inline uint64_t checksumUnits(taosim::decimal_t d)
+{
+    static constexpr uint64_t kPow10[] = {1ull, 10ull, 100ull, 1'000ull, 10'000ull, 100'000ull, 1'000'000ull,
+                                          10'000'000ull, 100'000'000ull, 1'000'000'000ull, 10'000'000'000ull};
+    int sign{}, exponent{};
+    BloombergLP::bdldfp::Uint128 significand;
+    if (BloombergLP::bdldfp::DecimalUtil::decompose(&sign, &significand, &exponent, d) == FP_NORMAL
+        && sign == 1 && significand.high() == 0 && exponent >= -8 && exponent <= 2) {
+        const unsigned __int128 units = static_cast<unsigned __int128>(significand.low()) * kPow10[exponent + 8];
+        if (units < (1ull << 50)) {
+            return static_cast<uint64_t>(units);
+        }
+    }
+    return static_cast<uint64_t>(std::llround(taosim::util::decimal2double(d) * 1e8));
+}
+
+// The book checksum the validator and miners hash: the sum of splitmix64(id ^ mix(side ^ mix(price ^ mix(quantity))))
+// over the resting orders with a quantity, price and quantity as llround(double * 1e8). A validator keeping the book
+// from the events compares its copy with it, exactly. depth 0 covers every order; otherwise the orders of the best
+// `depth` price levels a side that hold a quantity, which is what miners act on: an order wrong deeper in the book is
+// caught once it reaches them.
+inline uint64_t bookChecksum(const auto& book, uint32_t depth = 0)
+{
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    uint64_t h{};
+    auto add = [&](auto first, auto last) {  // best level first
+        for (uint32_t levels = 0; first != last && (depth == 0 || levels < depth); ++first) {
+            const auto price = checksumUnits(first->price());
+            bool quantity = false;
+            for (const auto& order : *first) {
+                const auto q = checksumUnits(order->m_volume);
+                if (q == 0) continue;
+                quantity = true;
+                const uint64_t side = std::to_underlying(order->m_direction);
+                h += mix(static_cast<uint64_t>(order->m_id) ^ mix(side ^ mix(price ^ mix(q))));
+            }
+            levels += quantity;
+        }
+    };
+    add(book->buyQueue().rbegin(), book->buyQueue().rend());
+    add(book->sellQueue().begin(), book->sellQueue().end());
+    return h;
+}
 
 }  // taosim::simulation::serialization
 
@@ -83,7 +162,10 @@ struct pack<taosim::simulation::serialization::ValidatorRequest>
         // fills in the account entries it leaves out and may ask for every account in full. Without it the state
         // is exactly as before.
         const bool dirtyAccountsOnly = representativeSimulation->exchange()->dirtyAccountsOnly();
-        o.pack_map(dirtyAccountsOnly ? 8 : 6);
+        o.pack_map(dirtyAccountsOnly ? 9 : 7);
+        // The engine reads the handshake header: a validator that does too answers with it.
+        o.pack("tsn"s);
+        o.pack(1);
         if (dirtyAccountsOnly) {
             o.pack("dirtyAccountsOnly"s);
             o.pack(true);
@@ -111,10 +193,28 @@ struct pack<taosim::simulation::serialization::ValidatorRequest>
 
                 o.pack(bookIdCanon);
 
-                o.pack_map(6);
+                const bool whole = v.fullDepth || v.fullDepthBooks.contains(bookIdCanon);
+                const bool hashed = v.checksumEvery != 0 && v.publishIndex % v.checksumEvery == 0;
+                o.pack_map(6 + Trade::packRemaining + whole + 2 * hashed);
 
                 o.pack("i"s);
                 o.pack(bookIdCanon);
+
+                if (whole) {
+                    o.pack("w"s);
+                    o.pack(true);
+                }
+                if (hashed) {
+                    o.pack("h"s);
+                    o.pack(taosim::simulation::serialization::bookChecksum(book, v.checksumDepth));
+                    o.pack("hd"s);
+                    o.pack(v.checksumDepth);
+                }
+
+                if (Trade::packRemaining) {
+                    o.pack("k"s);
+                    o.pack(exchange->signals().at(book->id())->publishedEvents);
+                }
 
                 o.pack("r"s);
                 o.pack(exchange->clearingManager().feePolicy()->makerTakerRatio(book->id(), 0));
@@ -195,8 +295,12 @@ struct pack<taosim::simulation::serialization::ValidatorRequest>
                     o.pack(v.volume());
                 };
 
-                const auto maxDepth = book->maxDepth();
-                const auto detailedDepth = book->detailedDepth();
+                // Whole: every level of either side. The views below take the depths as signed counts, so "no limit"
+                // is the deeper side's size rather than the largest size_t, which they would read as -1.
+                const auto maxDepth = whole
+                    ? std::max(book->buyQueue().size(), book->sellQueue().size())
+                    : book->maxDepth();
+                const auto detailedDepth = whole ? maxDepth : book->detailedDepth();
 
                 const auto& buyQueue = book->buyQueue();
                 o.pack("b"s);
@@ -383,8 +487,11 @@ struct pack<taosim::simulation::serialization::ValidatorRequest>
                 o, notice.msg, v.logDir.string(), std::string{ctx}, notice.bookIdOffset);
         };
 
+        // Under the ids the accounts are listed by, not 0 to the count less one: with ids that do not run from 0, an
+        // agent's notices went missing and an id with no account was listed.
         o.pack_map(remoteAgentCount);
-        for (AgentId agentId{}; agentId < remoteAgentCount; ++agentId) {
+        for (AgentId agentId : views::keys(representativeSimulation->exchange()->accounts())) {
+            if (agentId < 0) continue;
             o.pack(agentId);
             auto it = remoteResponsesPerAgent.find(agentId);
             if (it == remoteResponsesPerAgent.end()) {

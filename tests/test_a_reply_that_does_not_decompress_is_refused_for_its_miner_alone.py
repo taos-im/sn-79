@@ -4,7 +4,7 @@
 
 Text that decodes as base64 but is no lz4, zlib or zstd frame reaches the decompressor, whose own error
 (RuntimeError, zlib.error, ZstdError) is not the ReplyRefused read_reply catches. It is refused as ReplyRefused, on the
-round's other replies are read as usual.
+JSON route and the binary one alike, and the round's other replies are read as usual.
 """
 import base64
 from types import SimpleNamespace
@@ -26,6 +26,8 @@ def test_a_payload_that_is_no_frame_of_the_engine_is_refused(engine):
     with pytest.raises(cmod.ReplyRefused, match=f"does not decompress as {engine}"):
         cmod.decode_reply({"books": None, "payload": GARBAGE}, engine=engine, version=64, max_bytes=1 << 20,
                           max_instructions=100)
+    with pytest.raises(cmod.ReplyRefused, match=f"does not decompress as {engine}"):
+        cmod.decode_reply_bytes(b"no frame", engine=engine, max_bytes=1 << 20, max_instructions=100)
 
 
 def _reply(uid, compressed=None):

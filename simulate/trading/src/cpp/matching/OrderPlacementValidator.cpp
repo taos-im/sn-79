@@ -465,11 +465,15 @@ OrderPlacementValidator::ExpectedResult
         const auto bandHi = book->bandLimit(true);
         const auto bandLo = book->bandLimit(false);
         const auto beyond = [&](decimal_t p) { return p > bandHi || p < bandLo; };
+        // The refusal counts towards the band's release as matching's own stop does: refused here, before matching,
+        // a book only miners cross past the band never released.
         if (payload->direction == OrderDirection::BUY) {
             if (book->sellQueue().hasActiveOrders() && book->bestAsk() <= payload->price && beyond(book->bestAsk())) {
+                book->noteBandRefusal();
                 return std::unexpected{OrderErrorCode::PRICE_BAND};
             }
         } else if (book->buyQueue().hasActiveOrders() && book->bestBid() >= payload->price && beyond(book->bestBid())) {
+            book->noteBandRefusal();
             return std::unexpected{OrderErrorCode::PRICE_BAND};
         }
     }
@@ -1020,11 +1024,17 @@ bool OrderPlacementValidator::checkFOK(
     book->sampleBandRef(m_exchange->simulation()->currentTimestamp());
     const auto bandHi = book->bandLimit(true);
     const auto bandLo = book->bandLimit(false);
+    // A level inside the order's limit that the band stops is a refusal for the band, counted towards its release.
+    const auto pastBand = [&](decimal_t levelPrice, bool withinLimit) {
+        const bool past = levelPrice > bandHi || levelPrice < bandLo;
+        if (past && withinLimit) book->noteBandRefusal();
+        return past;
+    };
     const auto buyBeyond = [&](decimal_t levelPrice) {
-        return levelPrice > std::min(payload->price, bandHi) || levelPrice < bandLo;
+        return pastBand(levelPrice, levelPrice <= payload->price) || levelPrice > payload->price;
     };
     const auto sellBeyond = [&](decimal_t levelPrice) {
-        return levelPrice < std::max(payload->price, bandLo) || levelPrice > bandHi;
+        return pastBand(levelPrice, levelPrice >= payload->price) || levelPrice < payload->price;
     };
 
     if (payload->postOnly) [[unlikely]] {

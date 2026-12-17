@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,24 +31,33 @@ using namespace taosim::literals;
 namespace
 {
 
+// As DeferredL3Logger writes the line, a late answer's state included.
 template<typename Item>
-std::string legacyLine(const Item& item, BookId bookIdCanon, uint64_t eventId)
+std::string legacyLine(
+    const Item& item, BookId bookIdCanon, uint64_t eventId, std::optional<Timestamp> lateState = {})
 {
     rapidjson::Document json;
     item.L3Serialize(json);
     if constexpr (!std::same_as<Item, taosim::InstructionLogContext>) {
         json["g"]["b"].SetUint(bookIdCanon);
     }
+    if (lateState) {
+        json.AddMember("late", rapidjson::Value{*lateState}, json.GetAllocator());
+    }
     json.AddMember("k", rapidjson::Value{eventId}, json.GetAllocator());
     return taosim::json::json2str(json);
 }
 
-std::string fmtLine(const auto& item, BookId bookIdCanon, uint64_t eventId)
+// As L3EventLogger writes the line; only instruction, order and cancel lines name a late answer's state.
+std::string fmtLine(
+    const auto& item, BookId bookIdCanon, uint64_t eventId, std::optional<Timestamp> lateState = {})
 {
+    using T = std::remove_cvref_t<decltype(item)>;
     fmt::memory_buffer buf;
-    if constexpr (std::same_as<std::remove_cvref_t<decltype(item)>,
-                               taosim::InstructionLogContext>) {
-        taosim::l3fmt::formatItem(buf, item, eventId);
+    if constexpr (std::same_as<T, taosim::InstructionLogContext>) {
+        taosim::l3fmt::formatItem(buf, item, eventId, lateState);
+    } else if constexpr (std::same_as<T, OrderWithLogContext> || std::same_as<T, CancellationWithLogContext>) {
+        taosim::l3fmt::formatItem(buf, item, bookIdCanon, eventId, lateState);
     } else {
         taosim::l3fmt::formatItem(buf, item, bookIdCanon, eventId);
     }
@@ -197,6 +208,79 @@ TEST(L3FmtTests, InstructionLinesMatchLegacy)
 
     EXPECT_EQ(fmtLine(marketItem, 0, 1), legacyLine(marketItem, 0, 1));
     EXPECT_EQ(fmtLine(limitItem, 0, 2), legacyLine(limitItem, 0, 2));
+}
+
+//-------------------------------------------------------------------------
+// A LATE ANSWER'S RECORD NAMES THE STATE THE ANSWER WAS COMPUTED ON: "late", the state's
+// timestamp, just before "k" on its instruction, order and cancel lines, in both writers. Nothing else on the line
+// differs from the same record written for an answer that came on time.
+
+namespace
+{
+
+constexpr Timestamp kLateState{29'000'000'000};
+
+// The order, cancel and instruction records a late answer's instruction can write.
+struct LateRecords
+{
+    OrderWithLogContext order{
+        std::make_shared<LimitOrder>(
+            42997, Timestamp{11177778068}, DEC(0.6551), OrderDirection::BUY, DEC(299.42)),
+        std::make_shared<OrderLogContext>(4, 3)};
+    CancellationWithLogContext cancel{
+        taosim::event::Cancellation{11542, DEC(0.5316)},
+        std::make_shared<CancellationLogContext>(4, 1, Timestamp{505556166122})};
+    taosim::InstructionLogContext market{
+        4, 29591, MessagePayload::create<PlaceOrderMarketPayload>(OrderDirection::BUY, DEC(0.3427), 0_dec, BookId{97})};
+    taosim::InstructionLogContext limit{
+        4, 9542,
+        MessagePayload::create<PlaceOrderLimitPayload>(
+            OrderDirection::SELL, DEC(0.8321), DEC(299.42), DEC(1.25), BookId{16})};
+};
+
+}  // namespace
+
+TEST(L3FmtTests, ALateRecordNamesItsStateJustBeforeItsEventIdInBothWriters)
+{
+    const LateRecords records;
+    for (const auto state : {kLateState, std::numeric_limits<Timestamp>::max()}) {
+        const auto tail = fmt::format(R"(,"late":{},"k":7235}})", state);
+        for (const auto& line : {
+                 fmtLine(records.order, 35, 7235, state), fmtLine(records.cancel, 35, 7235, state),
+                 fmtLine(records.market, 35, 7235, state), fmtLine(records.limit, 35, 7235, state)}) {
+            EXPECT_TRUE(line.ends_with(tail)) << line;
+        }
+        EXPECT_EQ(fmtLine(records.order, 35, 7235, state), legacyLine(records.order, 35, 7235, state));
+        EXPECT_EQ(fmtLine(records.cancel, 35, 7235, state), legacyLine(records.cancel, 35, 7235, state));
+        EXPECT_EQ(fmtLine(records.market, 35, 7235, state), legacyLine(records.market, 35, 7235, state));
+        EXPECT_EQ(fmtLine(records.limit, 35, 7235, state), legacyLine(records.limit, 35, 7235, state));
+    }
+}
+
+TEST(L3FmtTests, ALateRecordDiffersFromAnOnTimeOneOnlyInItsState)
+{
+    const LateRecords records;
+    const auto withoutState = [](std::string line) {
+        const auto member = fmt::format(R"(,"late":{})", kLateState);
+        const auto at = line.find(member);
+        EXPECT_NE(at, std::string::npos) << line;
+        return at == std::string::npos ? line : line.erase(at, member.size());
+    };
+
+    EXPECT_EQ(withoutState(fmtLine(records.order, 35, 7235, kLateState)), fmtLine(records.order, 35, 7235));
+    EXPECT_EQ(withoutState(fmtLine(records.cancel, 35, 7235, kLateState)), fmtLine(records.cancel, 35, 7235));
+    EXPECT_EQ(withoutState(fmtLine(records.market, 35, 7235, kLateState)), fmtLine(records.market, 35, 7235));
+    EXPECT_EQ(withoutState(fmtLine(records.limit, 35, 7235, kLateState)), fmtLine(records.limit, 35, 7235));
+}
+
+TEST(L3FmtTests, AnOnTimeRecordNamesNoState)
+{
+    const LateRecords records;
+    for (const auto& line : {
+             fmtLine(records.order, 35, 7235), fmtLine(records.cancel, 35, 7235), fmtLine(records.market, 35, 7235),
+             fmtLine(records.limit, 35, 7235)}) {
+        EXPECT_EQ(line.find(R"("late")"), std::string::npos) << line;
+    }
 }
 
 //-------------------------------------------------------------------------

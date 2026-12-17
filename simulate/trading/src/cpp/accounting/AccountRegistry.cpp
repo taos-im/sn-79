@@ -6,6 +6,11 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string_regex.hpp>
+#include <fmt/core.h>
+
+#include <algorithm>
+#include <exception>
+#include <limits>
 
 //-------------------------------------------------------------------------
 
@@ -79,8 +84,20 @@ void AccountRegistry::registerLocal(
 
 AgentId AccountRegistry::registerRemote(std::optional<Account> account) noexcept
 {
-    m_accounts[m_remoteIdCounter] = account.value_or(m_accountTemplate());
-    return m_remoteIdCounter++;
+    // Never an id an account already holds: accounts reach the registry without moving the counter (an explicit id, a
+    // lookup that inserts, a counter restored from a checkpoint), and taking the counter's id overwrote them.
+    while (m_accounts.contains(m_remoteIdCounter)) {
+        if (m_remoteIdCounter == std::numeric_limits<AgentId>::max()) {
+            fmt::println(stderr, "AccountRegistry: every remote id is taken");
+            std::terminate();
+        }
+        ++m_remoteIdCounter;
+    }
+    // The template only when no account is given: value_or called it either way.
+    m_accounts[m_remoteIdCounter] = account ? std::move(*account) : m_accountTemplate();
+    const auto id = m_remoteIdCounter;
+    if (id < std::numeric_limits<AgentId>::max()) ++m_remoteIdCounter;
+    return id;
 }
 
 //-------------------------------------------------------------------------
@@ -94,7 +111,9 @@ bool AccountRegistry::registerRemote(AgentId agentId, Account::Holdings holdings
         acct.activeOrders().resize(acct.holdings().size());
         return acct;
     }();
-    m_remoteIdCounter = std::max(m_remoteIdCounter, agentId + 1);
+    // In 64 bits: at the top of the id range the bump wrapped the counter negative.
+    m_remoteIdCounter = static_cast<AgentId>(std::min<int64_t>(
+        std::numeric_limits<AgentId>::max(), std::max<int64_t>(m_remoteIdCounter, int64_t{agentId} + 1)));
     return true;
 }
 
@@ -139,7 +158,9 @@ void AccountRegistry::registerJson(const rapidjson::Value& json)
         if (agentId < 0) {
             m_localIdCounter = std::min(m_localIdCounter, agentId);
         } else {
-            m_remoteIdCounter = std::max(m_remoteIdCounter, agentId + 1);
+            // In 64 bits: at the top of the id range the bump wrapped the counter negative.
+            m_remoteIdCounter = static_cast<AgentId>(std::min<int64_t>(
+                std::numeric_limits<AgentId>::max(), std::max<int64_t>(m_remoteIdCounter, int64_t{agentId} + 1)));
         }
     }
 }

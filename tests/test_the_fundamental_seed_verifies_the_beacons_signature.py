@@ -115,7 +115,7 @@ def test_the_default_verifier_is_the_chainlayers_and_the_two_counts_reach_the_ga
     import inspect
     src = inspect.getsource(fs.http_randomness)
     assert "verifier = beacon_verifier()" in src
-    src = inspect.getsource(fs.attach)
+    src = inspect.getsource(fs._draw)  # the draw, used by attach at the boundary and ahead of it
     assert 'count("drand_bad_signature")' in src and 'count("drand_unverified")' in src
     src = inspect.getsource(report.fundamental_seed_gauges)
     assert '"drand_bad_signature"' in src and '"drand_unverified"' in src

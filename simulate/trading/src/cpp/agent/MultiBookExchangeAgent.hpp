@@ -119,6 +119,13 @@ public:
         // A GTT order's absolute deadline in the sweep's seconds, from the block it was placed in: a remainder
         // restored blocks later continues this order and dies when it would have.
         std::optional<Timestamp> gttDeadline;
+        // The retention clock's block it was recorded in.
+        uint64_t at{};
+        // The engine's count of starts from a save when it was placed, so a remainder restored after a resume names
+        // the start its order belongs to.
+        uint64_t resume{};
+        // A market order's terms, beside the empty `order`, for a record of the fill only: nothing restores from them.
+        PlaceOrderMarketPayload::Ptr market;
     };
 
     // `order` may be NULL, and that is meaningful rather than an error: a MARKET order can
@@ -131,6 +138,9 @@ public:
         AgentId agentId,
         PlaceOrderLimitPayload::Ptr order,
         std::optional<OrderID> orderId = std::nullopt) noexcept;
+
+    // Keep a market order's terms with its placement, recorded with no payload, for a record of the fill.
+    void recordPoolMarketTerms(TradeID id, PlaceOrderMarketPayload::Ptr market) noexcept;
 
     [[nodiscard]] const PoolPlacement* poolPlacement(TradeID id) const noexcept
     {
@@ -145,8 +155,13 @@ public:
     // A placement carried through a checkpoint, for an embedding host.
     void restorePoolPlacement(TradeID id, PoolPlacement placement)
     {
-        m_poolPlacements.insert_or_assign(id, std::move(placement));
+        if (m_poolPlacements.insert_or_assign(id, std::move(placement)).second) { m_poolPlacementOrder.push_back(id); }
     }
+
+    // A placement is kept `horizon` blocks of the retention clock past its sweep: its outcome comes
+    // inside the carry's horizon, however many sweeps follow it. The clock is the exchange service's.
+    void setRetentionClock(uint64_t clock) noexcept { m_retentionClock = clock; }
+    void releaseAgedPoolPlacements(uint64_t horizon) noexcept;
 
     [[nodiscard]] auto&& accounts(this auto&& self) noexcept { return self.m_accounts; }
     [[nodiscard]] auto&& books(this auto&& self) noexcept { return self.m_books; }
@@ -196,6 +211,16 @@ public:
     void setCappedPairs(std::vector<std::pair<AgentId, BookId>> pairs);
     [[nodiscard]] const auto& cappedPairs() const noexcept { return m_cappedPairs; }
 
+    // The late validator answer whose instruction the exchange is handling, if any: the state it was computed on is
+    // named on the records written for its agent meanwhile (ExchangeSignals::lateAnswer), and on the order a close
+    // it asks for places. lateStateOf: that state, when the answer in hand is `agentId`'s.
+    [[nodiscard]] const auto& lateAnswer() const noexcept { return m_lateAnswer; }
+    [[nodiscard]] std::optional<Timestamp> lateStateOf(AgentId agentId) const noexcept
+    {
+        if (!m_lateAnswer || m_lateAnswer->agentId != agentId) return std::nullopt;
+        return m_lateAnswer->state;
+    }
+
     // Orders their owners cancelled in full through the distributed path since the last take, as (book, order):
     // an embedding host takes them when tracking is on.
     // pendingOwnerCancel answers for the ones not yet taken.
@@ -204,6 +229,13 @@ public:
         return std::exchange(m_ownerCancels, {});
     }
     void trackOwnerCancels(bool on) noexcept { m_trackOwnerCancels = on; }
+    // An order self-trade prevention cancels in full is marked as an owner's full cancel is, since that cancel is the
+    // engine's final word on it and a restore must never re-place it; one it only shrinks is not, as an owner's
+    // partial cancel is not.
+    void markCancelledInFull(BookId bookId, OrderID orderId)
+    {
+        if (m_trackOwnerCancels) m_ownerCancels.emplace_back(bookId, orderId);
+    }
     [[nodiscard]] bool pendingOwnerCancel(BookId bookId, OrderID orderId) const noexcept
     {
         return std::ranges::find(m_ownerCancels, std::pair{bookId, orderId}) != m_ownerCancels.end();
@@ -281,6 +313,8 @@ private:
     std::unique_ptr<taosim::book::BookProcessManager> m_bookProcessManager;
     std::unique_ptr<taosim::matching::ClearingManager> m_clearingManager;
     std::set<std::pair<AgentId, BookId>> m_cappedPairs;
+    // Set only while handleDistributedMessage handles a late answer's instruction; never between steps.
+    std::optional<taosim::matching::LateAnswer> m_lateAnswer;
     std::vector<std::pair<BookId, OrderID>> m_ownerCancels;
     bool m_trackOwnerCancels{};
     taosim::event::L3RecordContainer m_L3Record;
@@ -303,7 +337,8 @@ private:
     std::vector<taosim::book::WakeupChainRegistry> m_wakeupChains;
     std::shared_ptr<OrderID> m_orderIdCounter;
     std::shared_ptr<TradeID> m_tradeIdCounter;
-    static constexpr size_t s_poolPlacementCapacity = 4096;
+    static constexpr size_t s_poolPlacementCeiling = 1 << 16;
+    uint64_t m_retentionClock{};
     std::map<TradeID, PoolPlacement> m_poolPlacements;
     std::deque<TradeID> m_poolPlacementOrder;
     taosim::matching::SLTPContainer m_sltpContainer;

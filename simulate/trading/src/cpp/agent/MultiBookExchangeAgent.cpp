@@ -522,6 +522,22 @@ void MultiBookExchangeAgent::configure(const pugi::xml_node& node)
                 [this](MarketOrder::Ptr marketOrder, OrderContext ctx) {
                     marketOrderProcessedCallback(marketOrder, ctx);
                 });
+            // A ghosted remainder (tradeRemaining) is published as a cancel of what it held, so a book kept from the
+            // events drops it too.
+            book->signals().ghost.connect(
+                [this](LimitOrder::Ptr order, taosim::decimal_t volume, BookId bookId) {
+                    const taosim::event::Cancellation cancellation{order->id(), volume};
+                    m_L3Record.at(bookId).push(taosim::event::CancellationEvent(
+                        cancellation, simulation()->currentTimestamp(), order->price(), order->direction(),
+                        order->leverage()));
+                    const auto& info = m_books.at(bookId)->orderToClientInfo();
+                    const auto it = info.find(order->id());
+                    m_signals.at(bookId)->cancelLog(CancellationWithLogContext(
+                        cancellation,
+                        std::make_shared<CancellationLogContext>(
+                            it != info.end() ? it->second.agentId : AgentId{}, bookId,
+                            simulation()->currentTimestamp())));
+                });
             // SL/TP price feed: project Book trade events to
             // (bookId, latest price) and forward to the container.
             m_sltpContainer.priceFeed(bookId) =
@@ -531,6 +547,7 @@ void MultiBookExchangeAgent::configure(const pugi::xml_node& node)
                     });
             m_books.push_back(book);
             m_signals[bookId] = std::make_unique<taosim::matching::ExchangeSignals>();
+            m_signals[bookId]->lateAnswer = &m_lateAnswer;
             const BookId bookIdCanon = simulation()->bookIdCanon(bookId);
             if (loggingNode) {
                 if (L2Node) {
@@ -681,6 +698,13 @@ void MultiBookExchangeAgent::configure(const pugi::xml_node& node)
 
 //-------------------------------------------------------------------------
 
+void MultiBookExchangeAgent::recordPoolMarketTerms(TradeID id, PlaceOrderMarketPayload::Ptr market) noexcept
+{
+    if (const auto it = m_poolPlacements.find(id); it != m_poolPlacements.end()) it->second.market = std::move(market);
+}
+
+//-------------------------------------------------------------------------
+
 void MultiBookExchangeAgent::recordPoolPlacement(
     TradeID id, AgentId agentId, PlaceOrderLimitPayload::Ptr order, std::optional<OrderID> orderId) noexcept
 {
@@ -691,13 +715,34 @@ void MultiBookExchangeAgent::recordPoolPlacement(
         const auto nowSeconds = blockTs != 0 ? blockTs / 1'000'000'000ULL : simulation()->currentTimestamp();
         gttDeadline = nowSeconds + *order->expiryPeriod / 1'000'000'000ULL;
     }
-    m_poolPlacements.insert_or_assign(
-        id, PoolPlacement{.agentId = agentId, .order = order, .orderId = orderId, .gttDeadline = gttDeadline});
-    m_poolPlacementOrder.push_back(id);
-    // Bounded: a correction arrives within a batch or two, so history beyond that is dead
-    // weight on a live exchange carrying 129 books.
-    while (m_poolPlacementOrder.size() > s_poolPlacementCapacity) {
+    const auto inserted = m_poolPlacements.insert_or_assign(
+        id,
+        PoolPlacement{
+            .agentId = agentId,
+            .order = order,
+            .orderId = orderId,
+            .gttDeadline = gttDeadline,
+            .at = m_retentionClock,
+            .resume = simulation()->resumeCount()})
+        .second;
+    if (inserted) { m_poolPlacementOrder.push_back(id); }
+    // A memory ceiling only: the horizon releases placements (releaseAgedPoolPlacements).
+    while (m_poolPlacementOrder.size() > s_poolPlacementCeiling) {
         m_poolPlacements.erase(m_poolPlacementOrder.front());
+        m_poolPlacementOrder.pop_front();
+    }
+}
+
+//-------------------------------------------------------------------------
+
+void MultiBookExchangeAgent::releaseAgedPoolPlacements(uint64_t horizon) noexcept
+{
+    while (!m_poolPlacementOrder.empty()) {
+        const auto it = m_poolPlacements.find(m_poolPlacementOrder.front());
+        if (it != m_poolPlacements.end()) {
+            if (it->second.at + horizon > m_retentionClock) { break; }
+            m_poolPlacements.erase(it);
+        }
         m_poolPlacementOrder.pop_front();
     }
 }
@@ -873,6 +918,30 @@ void queueExpiry(
                 std::vector{taosim::event::Cancellation{orderId}}, order.bookId)));
 }
 
+// The late answer in hand while the exchange handles one instruction: the instruction's own, or none, restored on
+// every return and while unwinding, so a handler's records are named for the instruction it handles and no other.
+class LateAnswerInHand
+{
+public:
+    LateAnswerInHand(
+        std::optional<taosim::matching::LateAnswer>& slot, const DistributedAgentResponsePayload& instruction) noexcept
+        : m_slot{slot}
+        , m_previous{std::exchange(
+              slot,
+              instruction.lateState
+                  ? std::optional{taosim::matching::LateAnswer{instruction.agentId, *instruction.lateState}}
+                  : std::nullopt)}
+    {}
+    ~LateAnswerInHand() noexcept { m_slot = m_previous; }
+
+    LateAnswerInHand(const LateAnswerInHand&) = delete;
+    LateAnswerInHand& operator=(const LateAnswerInHand&) = delete;
+
+private:
+    std::optional<taosim::matching::LateAnswer>& m_slot;
+    std::optional<taosim::matching::LateAnswer> m_previous;
+};
+
 // The line names the message by its type and that type's length, and carries none of its content.
 void dropDistributedMessage(Timestamp now, const Message& msg, std::string_view reason)
 {
@@ -898,6 +967,10 @@ void MultiBookExchangeAgent::handleDistributedMessage(const Message::Ptr& msg)
     if (payload == nullptr) {
         return dropDistributedMessage(simulation()->currentTimestamp(), *msg, "no agent payload");
     }
+    // A LATE ANSWER'S INSTRUCTION NAMES THE STATE THE ANSWER WAS COMPUTED ON, on the instruction, order and cancel
+    // records written for its agent while it is handled (ExchangeSignals) and on the order a close it asks for places
+    // (ClearingManager), so the L3 record tells a late answer's records from the others.
+    const LateAnswerInHand inHand{m_lateAnswer, *payload};
     const auto request = distributedRequest(msg->type);
     if (!request) {
         return handleDistributedUnknownMessage(msg);
@@ -1358,9 +1431,11 @@ void MultiBookExchangeAgent::handleDistributedPlaceLimitOrder(const Message::Ptr
                         OrderErrorCode2StrView(orderResult.ec).data()))));
     }
 
+    auto limitCtx = OrderClientContext(
+        payload->agentId, subPayload->clientOrderId, subPayload->delegate, subPayload->currency);
+    limitCtx.allowPartial = subPayload->allowPartial;
     const auto order = m_books[subPayload->bookId]->placeLimitOrder(
-        OrderClientContext(
-            payload->agentId, subPayload->clientOrderId, subPayload->delegate, subPayload->currency),
+        std::move(limitCtx),
         msg->arrival,
         orderResult.orderSize,
         subPayload->direction,
@@ -1471,16 +1546,19 @@ void MultiBookExchangeAgent::handleDistributedReplaceOrder(const Message::Ptr& m
         return refuseFor(validation.error());
     }
 
-    // The cancel, as a miner's cancel is made, recorded and answered.
+    // The cancel, as a miner's cancel is made, recorded and answered; each names a late answer's state as the replace
+    // does, so a replay of the two records them as the run did.
+    auto cancelEnvelope = MessagePayload::create<DistributedAgentResponsePayload>(
+        payload->agentId,
+        MessagePayload::create<CancelOrdersPayload>(std::vector{taosim::event::Cancellation{replace->orderId}}, bookId));
+    cancelEnvelope->lateState = payload->lateState;
+    auto placementEnvelope = MessagePayload::create<DistributedAgentResponsePayload>(payload->agentId, replacement);
+    placementEnvelope->lateState = payload->lateState;
     const auto asCancel = Message::create(
-        msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_CANCEL_ORDERS",
-        MessagePayload::create<DistributedAgentResponsePayload>(
-            payload->agentId,
-            MessagePayload::create<CancelOrdersPayload>(
-                std::vector{taosim::event::Cancellation{replace->orderId}}, bookId)));
+        msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_CANCEL_ORDERS", std::move(cancelEnvelope));
     const auto asPlacement = Message::create(
         msg->occurrence, msg->arrival, msg->source, name(), "DISTRIBUTED_PLACE_ORDER_LIMIT",
-        MessagePayload::create<DistributedAgentResponsePayload>(payload->agentId, replacement));
+        std::move(placementEnvelope));
     const taosim::event::Cancellation cancellation{replace->orderId, (*old)->volume()};
     // THE CANCEL'S OUTCOME DECIDES, before anything is answered, committed or recorded: a cancel that does not take
     // leaves the old order as it was, and the replace is refused for the cancel's reason.
@@ -1508,8 +1586,11 @@ void MultiBookExchangeAgent::handleDistributedReplaceOrder(const Message::Ptr& m
     // The placement, from the check the replacement passed: the state it was checked against is the state now, the
     // old order's reservation released by its cancel as the check counted it.
     const auto orderResult = m_clearingManager->commitOrder(desc, *validation);
+    auto replacementCtx =
+        OrderClientContext(payload->agentId, replacement->clientOrderId, replacement->delegate, replacement->currency);
+    replacementCtx.allowPartial = replacement->allowPartial;
     const auto order = book->placeLimitOrder(
-        OrderClientContext(payload->agentId, replacement->clientOrderId, replacement->delegate, replacement->currency),
+        std::move(replacementCtx),
         msg->arrival,
         orderResult.orderSize,
         replacement->direction,
@@ -1590,10 +1671,22 @@ void MultiBookExchangeAgent::handleDistributedCancelOrders(const Message::Ptr& m
 
         const auto book = m_books[bookId];
         const auto& order2ctx = book->orderToClientInfo();
-        for (const auto& cancellation : subPayload->cancellations) {
-            // Another agent's order is not found, whatever became of it; the book says why its own failed.
-            auto ctxIt = order2ctx.find(cancellation.id);
-            if (ctxIt != order2ctx.end() && ctxIt->second.agentId != payload->agentId) {
+        const auto volumeIncrementDecimals = m_config.parameters().volumeIncrementDecimals;
+        for (auto cancellation : subPayload->cancellations) {
+            // Cut to the lot, as a local agent's cancel is: the book cuts at the finest of its decimals, so a cancel
+            // of less than the lot was answered as cancelled, left the order off its lot and freed nothing.
+            if (cancellation.volume) {
+                cancellation.volume = taosim::util::round(*cancellation.volume, volumeIncrementDecimals);
+            }
+            // Another agent's order is not found, whatever became of it; the book says why its own failed. Its owner is
+            // read from the book's record of its departure too: once it had left, the sender was told how it ended.
+            const auto owner = [&]() -> std::optional<AgentId> {
+                if (const auto ctxIt = order2ctx.find(cancellation.id); ctxIt != order2ctx.end()) {
+                    return ctxIt->second.agentId;
+                }
+                return book->departedOwner(cancellation.id);
+            }();
+            if (owner && *owner != payload->agentId) {
                 failures.push_back(cancellation);
                 reasons.emplace_back("ORDER_NOT_FOUND");
                 continue;

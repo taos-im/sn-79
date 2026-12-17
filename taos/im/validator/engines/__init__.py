@@ -375,7 +375,26 @@ class MarketEngine(ABC):
             bound = min(MAX_INSTRUCTION_DELAY, max_instruction_delay_ns(validator.config)) if validator is not None else MAX_INSTRUCTION_DELAY
         except (AttributeError, TypeError, ValueError):
             bound = MAX_INSTRUCTION_DELAY
-        unstamped, late, restamped, delay_max = 0, 0, 0, 0
+        unstamped, late, restamped, delay_max, refused_deadline = 0, 0, 0, 0, 0
+        # an order past the service's deadline at the drain is answered, never placed late: the
+        # exchange engine's _refuse_drained carries the refusal to the service; an engine without one drops it
+        now_ns = int(self._round_open_ns)  # this drain's open, stamped above: the clock is read once a drain
+        refuse = getattr(self, "_refuse_drained", None)
+        kept = []
+        for instr in instrs:
+            if isinstance(instr, dict):
+                deadline = instr.pop("deadlineNs", None)
+                try:
+                    past = deadline is not None and now_ns > int(deadline)
+                except (TypeError, ValueError):
+                    past = False
+                if past:
+                    refused_deadline += 1
+                    if refuse is not None:
+                        refuse(instr, "not_placed_deadline")
+                    continue
+            kept.append(instr)
+        instrs = kept
         for instr in instrs:
             if isinstance(instr, dict):
                 received = instr.pop("receivedNs", None)
@@ -413,7 +432,11 @@ class MarketEngine(ABC):
         # late counts the receipts before the previous open, how often the poller lagged a drain
         # restamped counts the receipts the drain re-stamped (absent, malformed, before every kept open, in the future)
         self.queued_order_counts = {"drained": len(instrs), "unstamped": unstamped, "late": late, "restamped": restamped,
-                                    "delay_max_ns": delay_max}
+                                    "delay_max_ns": delay_max, "refused_deadline": refused_deadline}
+        # the fetch's receipt verdicts since the last drain (receipts.py), as receipt_<verdict>
+        from taos.im.validator import receipts
+
+        self.queued_order_counts.update(receipts.take_counts(self))
         return instrs
 
     def _stop_external_poller(self) -> None:

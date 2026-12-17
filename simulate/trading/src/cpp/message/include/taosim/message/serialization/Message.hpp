@@ -13,6 +13,8 @@
 #include <taosim/serialization/msgpack/common.hpp>
 #include <taosim/serialization/msgpack/utils.hpp>
 
+#include <optional>
+
 //-------------------------------------------------------------------------
 
 namespace msgpack
@@ -39,6 +41,7 @@ struct convert<Message>
         }
         v.type = *type;
 
+        std::optional<Timestamp> late;
         for (const auto& [k, val] : o.via.map) {
             auto key = k.as<std::string_view>();
 
@@ -58,6 +61,13 @@ struct convert<Message>
                 v.payload = PayloadFactory::createFromMessagePack(
                     val, *type, PayloadFactory::UnknownType::EMPTY_PAYLOAD);
             }
+            else if (key == "late") {
+                late = val.as<Timestamp>();
+            }
+        }
+        // After the loop, so the instruction is read whatever the order of the pairs.
+        if (const auto envelope = std::dynamic_pointer_cast<DistributedAgentResponsePayload>(v.payload)) {
+            envelope->lateState = late;
         }
 
         return o;
@@ -70,7 +80,11 @@ struct pack<Message>
     template<typename Stream>
     msgpack::packer<Stream>& operator()(msgpack::packer<Stream>& o, const Message& v) const
     {
-        o.pack_map(6);
+        // A late answer's instruction in flight keeps the state it names as a seventh pair; every other
+        // message packs its six as before.
+        const auto envelope = std::dynamic_pointer_cast<DistributedAgentResponsePayload>(v.payload);
+        const auto late = envelope != nullptr ? envelope->lateState : std::nullopt;
+        o.pack_map(late ? 7 : 6);
 
         o.pack("occurrence");
         o.pack(v.occurrence);
@@ -89,6 +103,11 @@ struct pack<Message>
 
         o.pack("payload");
         taosim::message::serialization::packMessagePayload(o, v.payload);
+
+        if (late) {
+            o.pack("late");
+            o.pack(*late);
+        }
 
         return o;
     }

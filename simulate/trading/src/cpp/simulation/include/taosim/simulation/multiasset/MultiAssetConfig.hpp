@@ -62,6 +62,11 @@ struct MultiAssetConfig
     bool measureStepWallClockTime{};          // print the per-step PROCESSED wall-clock breakdown
     bool stopOnRealizationFailure{true};      // a failed realization stops the run at the next barrier;
                                               // "0" lets the others go on without it
+    bool tradeRemaining{};                    // trades publish each order's remaining volume (Tr, Mr), and a
+                                              // ghosted remainder is published as a cancel
+    bool fullDepthFirstState{};               // states list every order until one is answered
+    uint32_t bookChecksumEvery{};             // every N-th state each book carries its checksum ('h'); 0: never
+    uint32_t bookChecksumDepth{21};           // over the best N price levels a side ('hd'; 0: every order)
     // Where EVENT_SIMULATION_START/END go: HTTP to host:port + generalMsgEndpoint, as
     // SimulationManager sends them. Empty host or port => offline, nothing is sent.
     net::NetworkingInfo netInfo;

@@ -209,6 +209,11 @@ rapidjson::Document ReplayEventLogger::makeLogEntryJson(Message::Ptr msg)
                 rapidjson::Document distributedAgentResponsePayloadJson{rapidjson::kObjectType, &allocator};
                 distributedAgentResponsePayloadJson.AddMember(
                     "a", rapidjson::Value{pld->agentId}, allocator);
+                // A late answer's instruction keeps the state it names, so a replay records it as the run did.
+                if (pld->lateState) {
+                    distributedAgentResponsePayloadJson.AddMember(
+                        "late", rapidjson::Value{*pld->lateState}, allocator);
+                }
                 distributedAgentResponsePayloadJson.AddMember(
                     "pld",
                     makePayloadJson(pld->payload).Move(),

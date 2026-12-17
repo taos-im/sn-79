@@ -60,6 +60,9 @@ class AgentResponse(BaseModel):
     """
     agent_id : int
     instructions : list[AgentInstruction] = []
+    # A miner whose axon serves the binary route (taos.im.protocol.wire) says so here, with that wire's VERSION; a
+    # validator with the binary wire on sends it binary requests from the next round. None: JSON only.
+    wire : int | None = None
     def add_instruction(self, instruction : AgentInstruction):
         """Append an instruction to this response.
 

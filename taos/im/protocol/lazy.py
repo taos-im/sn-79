@@ -5,6 +5,9 @@
 Split out of taos.im.protocol.models, which re-exports every name here; import from either.
 """
 from collections.abc import Mapping, Sequence
+
+import msgspec
+
 from taos.common.protocol import BaseModel
 from taos.im.protocol.orders import Order, Cancellation, OrderCurrency
 from taos.im.protocol.book import Book, LevelInfo, TradeInfo
@@ -187,7 +190,8 @@ class LazyBooks(Mapping):
     Lazily-parsed collection of order books.
 
     Attributes:
-        _raw_books (dict[int, dict]): Raw book data keyed by book_id.
+        _raw_books (dict[int, dict | msgspec.Raw]): Raw book data keyed by book_id: the decoded wire dict, or the book's
+            msgpack as it arrived (the binary wire's lazy read), decoded on first access.
         _parsed_books (dict[int, LazyBook]): Cache of parsed LazyBook objects.
     """
     def __init__(self, raw_books: dict):
@@ -196,7 +200,10 @@ class LazyBooks(Mapping):
 
     def __getitem__(self, book_id: int):
         if book_id not in self._parsed_books:
-            self._parsed_books[book_id] = LazyBook(self._raw_books[book_id])
+            raw = self._raw_books[book_id]
+            if isinstance(raw, msgspec.Raw):
+                raw = self._raw_books[book_id] = msgspec.msgpack.decode(raw)
+            self._parsed_books[book_id] = LazyBook(raw)
         return self._parsed_books[book_id]
 
     def __iter__(self):

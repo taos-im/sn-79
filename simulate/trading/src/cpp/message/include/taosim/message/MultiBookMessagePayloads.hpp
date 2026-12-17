@@ -34,6 +34,10 @@ struct DistributedAgentResponsePayload : public MessagePayload
 
     AgentId agentId;
     MessagePayload::Ptr payload;
+    // The state the agent's late validator answer was computed on (the batch's "late"), when this instruction came
+    // in one: named on the records written for the agent while the exchange handles it. Set by the engine from the
+    // batch, never read from a message, and kept with the message in flight by a checkpoint.
+    std::optional<Timestamp> lateState;
 
     DistributedAgentResponsePayload() noexcept = default;
 

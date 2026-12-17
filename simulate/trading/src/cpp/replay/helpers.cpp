@@ -74,17 +74,24 @@ Message::Ptr createMessageFromLogFileEntry(const std::string& entry, size_t line
 
     const std::string msgType{json["p"].GetString()};
 
+    const auto payload = [&] -> MessagePayload::Ptr {
+        if (!msgType.starts_with("DISTRIBUTED")) return makePayload(json);
+        auto envelope = MessagePayload::create<DistributedAgentResponsePayload>(
+            json["pld"]["a"].GetInt(), makePayload(json));
+        // The state a late answer's instruction named in the run, so the replay records it as the run did.
+        if (const auto late = json["pld"].FindMember("late");
+            late != json["pld"].MemberEnd() && late->value.IsUint64()) {
+            envelope->lateState = late->value.GetUint64();
+        }
+        return envelope;
+    }();
     return Message::create(
         json["o"].GetUint64(),
         json["o"].GetUint64() + json["d"].GetUint64(),
         json["s"].GetString(),
         json["t"].GetString(),
         msgType,
-        msgType.starts_with("DISTRIBUTED")
-            ? MessagePayload::create<DistributedAgentResponsePayload>(
-                json["pld"]["a"].GetInt(),
-                makePayload(json))
-            : makePayload(json));
+        payload);
 }
 
 //-------------------------------------------------------------------------

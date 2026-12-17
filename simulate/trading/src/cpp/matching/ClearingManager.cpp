@@ -248,26 +248,30 @@ bool ClearingManager::handleClosePosition(const ClosePositionDesc &closeDesc)
                 STPFlag::CO,
                 orderId
             );
+        // The run logged the order the close placed, and a replay feeds it unless its sender is replaced.
+        const auto sender = agentId < 0 ? accounts().idBimap().right.at(agentId) : "DISTRIBUTED_PROXY_AGENT";
+        const auto* simulation = m_exchange->simulation();
+        if (simulation->replayMode() && !simulation->isReplacedAgent(sender)) return true;
         if (agentId < 0) {
             m_exchange->simulation()->dispatchMessage(
                 m_exchange->simulation()->currentTimestamp(),
                 0,
-                accounts().idBimap().right.at(agentId),
+                sender,
                 m_exchange->name(),
                 "PLACE_ORDER_MARKET",
                 orderPayload
             );
         } else {
+            auto instruction = MessagePayload::create<DistributedAgentResponsePayload>(agentId, orderPayload);
+            // A close a late answer asks for places its order as that answer's: the state goes with it.
+            instruction->lateState = m_exchange->lateStateOf(agentId);
             m_exchange->simulation()->dispatchMessage(
                 m_exchange->simulation()->currentTimestamp(),
                 0,
-                "DISTRIBUTED_PROXY_AGENT",
+                sender,
                 m_exchange->name(),
                 "DISTRIBUTED_PLACE_ORDER_MARKET",
-                MessagePayload::create<DistributedAgentResponsePayload>(
-                    agentId,
-                    orderPayload
-                )
+                instruction
             );
         }
         

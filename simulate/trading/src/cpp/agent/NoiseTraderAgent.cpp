@@ -59,6 +59,8 @@ void NoiseTraderAgent::configure(const pugi::xml_node& node)
     m_bookCount = simulation()->exchange()->books().size();
     m_priceIncrement = 1 / std::pow(10, simulation()->exchange()->config().parameters().priceIncrementDecimals);
     m_volumeIncrement = 1 / std::pow(10, simulation()->exchange()->config().parameters().volumeIncrementDecimals);
+    // The first wakeup on a book with no best bid prices from here, as a stylized trader's first forecast does.
+    m_price = taosim::util::decimal2double(simulation()->exchange()->config2().initialPrice);
 
     m_debug = node.attribute("debug").as_bool();
 

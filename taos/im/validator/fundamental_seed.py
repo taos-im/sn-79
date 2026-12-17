@@ -463,19 +463,25 @@ def _record(v, r: int, value: bytes, randomness: bytes, source: str, ts_ns: int)
         bt.logging.warning(f"[SEED] could not record round {r} in {log_dir}", exc_info=True)
 
 
-async def attach(v, response: dict, ts_ns: int, closed_at: float, seed_fn=seed_for, latest_fn=http_latest) -> dict:
-    """The batch with the step seed beside its responses when the state at ts_ns ends a seed interval; the batch
-    unchanged otherwise. The seed is recorded and its source counted (v.fundamental_seed_sources)."""
-    if not crosses_seed_boundary(ts_ns, getattr(v.simulation, "publish_interval", 0), seed_intervals(v.simulation)):
-        return response
+def early_steps(v, intervals_ns) -> int:
+    """--simulation.seeding.early_steps: how many states ahead of the boundary's state the seed is drawn, 0 off; kept
+    below the shortest seed interval's steps, so a boundary's draw never starts before the previous one was sent."""
+    seeding = getattr(getattr(getattr(v, "config", None), "simulation", None), "seeding", None)
+    try:
+        lead = max(int(getattr(seeding, "early_steps", 0) or 0), 0)
+    except (TypeError, ValueError):
+        return 0
+    step = int(getattr(getattr(v, "simulation", None), "publish_interval", 0) or 0)
+    if lead and step > 0:
+        shortest = min(int(k) for k in intervals_ns if int(k) > 0) if intervals_ns else SEED_INTERVAL_NS
+        lead = min(lead, max(shortest // step - 1, 0))
+    return lead
+
+
+async def _draw(v, closed_at: float, seed_fn, latest_fn, count) -> tuple:
+    """The round, its randomness and its source for a seed drawn after the reply window closed at closed_at."""
     subtensor = getattr(v, "subtensor", None)
     use_drand = drand_enabled(v)
-    sources = getattr(v, "fundamental_seed_sources", None)
-    if not isinstance(sources, dict):
-        sources = v.fundamental_seed_sources = {}
-
-    def count(key):
-        sources[key] = sources.get(key, 0) + 1
 
     async def http_get(r):
         return await http_randomness(r, on_disagree=lambda: count("drand_disagree"),
@@ -487,16 +493,71 @@ async def attach(v, response: dict, ts_ns: int, closed_at: float, seed_fn=seed_f
 
     async def no_chain(r):
         return None
-    secret = secret_for(v, getattr(v.simulation, "logDir", None), count)
     if not use_drand and subtensor is None:
-        r, randomness, source = 0, os.urandom(32), "random"
-    else:
-        latest = await latest_fn() if use_drand else None
-        if use_drand:
-            note_clock_skew(v, clock_skew_sample(closed_at, latest))
-        r, randomness, source = await seed_fn(closed_at, http_get if use_drand else no_http,
-                                              seed_chain_getter(v) if subtensor is not None else no_chain,
-                                              min_round=(int(latest) + 1) if latest else 0)
+        return 0, os.urandom(32), "random"
+    latest = await latest_fn() if use_drand else None
+    if use_drand:
+        note_clock_skew(v, clock_skew_sample(closed_at, latest))
+    return await seed_fn(closed_at, http_get if use_drand else no_http,
+                         seed_chain_getter(v) if subtensor is not None else no_chain,
+                         min_round=(int(latest) + 1) if latest else 0)
+
+
+def _early_value(early):
+    """The early draw's (round, randomness, source) once it finished well, else None."""
+    task = early.get("task")
+    if task is None or not task.done() or task.cancelled() or task.exception() is not None:
+        return None
+    return task.result()
+
+
+async def attach(v, response: dict, ts_ns: int, closed_at: float, seed_fn=seed_for, latest_fn=http_latest) -> dict:
+    """The batch with the step seed beside its responses when the state at ts_ns ends a seed interval; the batch
+    unchanged otherwise. The seed is recorded and its source counted (v.fundamental_seed_sources).
+
+    With --simulation.seeding.early_steps n the seed is drawn at the state n steps before the boundary's, after its own
+    reply window closed, in the background (v.fundamental_seed_early), and every batch from then to the boundary's
+    state carries it once it is in; the boundary's state waits for it only if it is late, records it at its own time
+    and clears it. A failed early draw, or none, leaves the boundary's state to draw as without the lead."""
+    step = getattr(v.simulation, "publish_interval", 0)
+    intervals = seed_intervals(v.simulation)
+    sources = getattr(v, "fundamental_seed_sources", None)
+    if not isinstance(sources, dict):
+        sources = v.fundamental_seed_sources = {}
+
+    def count(key):
+        sources[key] = sources.get(key, 0) + 1
+
+    lead = early_steps(v, intervals)
+    early = getattr(v, "fundamental_seed_early", None)
+    if lead and step and early is None and crosses_seed_boundary(int(ts_ns) + lead * int(step), step, intervals):
+        early = v.fundamental_seed_early = {
+            "boundary": int(ts_ns) + lead * int(step),
+            "task": asyncio.ensure_future(_draw(v, closed_at, seed_fn, latest_fn, count)),
+        }
+    at_boundary = crosses_seed_boundary(ts_ns, step, intervals)
+    if early is not None and int(ts_ns) > early["boundary"]:
+        early["task"].cancel()
+        early = v.fundamental_seed_early = None
+    if not at_boundary:
+        drawn = _early_value(early) if early is not None else None
+        if drawn is None:
+            return response
+        r, randomness, _source = drawn
+        return {**response, "seed": [int(r), step_value(secret_for(v, getattr(v.simulation, "logDir", None), count),
+                                                         randomness)]}
+    secret = secret_for(v, getattr(v.simulation, "logDir", None), count)
+    drawn = None
+    if early is not None and int(ts_ns) == early["boundary"]:
+        v.fundamental_seed_early = None
+        try:
+            drawn = await early["task"]
+        except Exception:
+            bt.logging.warning(f"[SEED] the early draw for {ts_ns} failed; drawing at the boundary")
+            drawn = None
+    if drawn is None:
+        drawn = await _draw(v, closed_at, seed_fn, latest_fn, count)
+    r, randomness, source = drawn
     count(source)
     if source != "drand":
         bt.logging.warning(f"[SEED] step seed at {ts_ns} from {source} (round {r})")

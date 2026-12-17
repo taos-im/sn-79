@@ -285,6 +285,8 @@ class GenTRXService:
         self._last_health_check: float = 0.0
         self._health_check_interval: float = 60.0  # seconds between /health pings
         self._last_health_ok: bool | None = None   # None = never checked
+        self._health_failures_total: int = 0
+        self._last_scores_at: float = 0.0
         # Max sim timestamp we've pushed to the gradient server — lets us
         # skip the /data-status + /round HTTP chatter during the warmup
         # window (sim time < window_ns) before any parquet could exist.
@@ -938,6 +940,7 @@ class GenTRXService:
             int(uid_str): score_data
             for uid_str, score_data in payload.get("scores", {}).items()
         }
+        self._last_scores_at = time.time()
         agg = payload.get("aggregation")
         if agg:
             self._last_aggregation_stats = dict(agg)
@@ -970,6 +973,22 @@ class GenTRXService:
     def get_config(self) -> dict:
         """Return the gradient server's effective hyperparameter config."""
         return dict(self._last_config)
+
+    def get_client_stats(self) -> dict:
+        """The client's own side, for the validator's gauges: the gradient server's health as last checked
+        (1 ok, 0 failed, -1 unchecked) and the failed checks, the state transport's sends, drops and retries,
+        the queue depth, and the age of the last scores received (-1 before any)."""
+        ok = self._last_health_ok
+        return {
+            "health_ok": -1 if ok is None else (1 if ok else 0),
+            "health_failures_total": self._health_failures_total,
+            "tx_sends_total": self._tx_sends_total,
+            "tx_drops": self._tx_drops,
+            "tx_retries_total": self._tx_retries_total,
+            "tx_queue": self._tx_queue.qsize(),
+            "scores_age_s": (time.time() - self._last_scores_at) if self._last_scores_at else -1,
+            "last_score_round_seen": self._last_score_round_seen,
+        }
 
     def register_benchmark_bucket(self, uid: int, bucket: dict) -> bool:
         """POST /gentrx/register_bucket/{uid} — inject static bucket for a benchmark miner.
@@ -1008,6 +1027,8 @@ class GenTRXService:
         except Exception as exc:
             ok = False
             gtx_log.warning("health check failed: %s", exc)
+        if not ok:
+            self._health_failures_total += 1
         if ok and self._last_health_ok is not True:
             gtx_log.info("gradient server healthy at %s", self._server_url)
         elif not ok and self._last_health_ok is not False:

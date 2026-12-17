@@ -34,6 +34,16 @@ def add_simulation_args(cls, parser):
     )
 
     parser.add_argument(
+        "--simulation.seeding.early_steps",
+        type=int,
+        default=2,
+        help="Draw the fundamental's step seed this many states ahead of the state whose reply window crosses its "
+             "boundary, in the background, and send it with every batch from then to that state, which waits for it "
+             "only if the draw is late. The default, 2, starts the draw about two rounds before that state. 0 draws "
+             "it at that state, which waits for drand. Kept below the shortest seed interval's steps.",
+    )
+
+    parser.add_argument(
         "--simulation.seeding.external.symbol.coinbase",
         type=str,
         help="Coinbase futures market symbol price to be used to seed external price used in simulation.",
@@ -68,6 +78,16 @@ def add_simulation_args(cls, parser):
              "each simulation tick (GET /api/v1/orders/pending). "
              "Set to empty string to disable external order fetching.",
         default="http://localhost:8080",
+    )
+
+    parser.add_argument(
+        "--simulation.receipt_enforce",
+        action="store_true",
+        help="Refuse a queued order whose data-service receipt does not verify under a key the service publishes at "
+             "GET /api/v1/meta/receipt-key (unsigned, an unknown key, a bad signature or a malformed stamp). Off by "
+             "default: every verdict is still counted (the queued_orders_receipt_* gauges), so a rollout is watched "
+             "before it binds.",
+        default=False,
     )
 
     parser.add_argument(

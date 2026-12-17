@@ -81,7 +81,7 @@ struct SLTPEntry
     decimal_t baseTp;
     bool isSL{false};
     // Set once a price band has cut this close and its owner was told, so an armed close fired again is
-    // not told again. Not checkpointed.
+    // not told again. Checkpointed, so a resume does not tell the owner again either.
     bool bandTold{false};
 };
 
@@ -104,6 +104,24 @@ struct Slot
     // slot's close drains it, not the oldest slot of the FIFO, which may still be live.
     OrderID originatingOrderId{};
     bool fired{false};
+};
+
+// What one trade's covering step took from its owner's coverage, so a trade the chain later declines, in part or in
+// full, can give it back exactly: each piece is the volume taken from one slot, with the slot's triggers as they stood,
+// so a slot emptied since can be rebuilt.
+struct SLTPCoverRecord
+{
+    struct Piece
+    {
+        size_t side{};
+        OrderID originatingOrderId{};
+        decimal_t volume;
+        bool erased{false};
+        bool fired{false};
+        std::optional<SLTPEntry> stopLoss;
+        std::optional<SLTPEntry> takeProfit;
+    };
+    std::vector<Piece> pieces;
 };
 
 //-------------------------------------------------------------------------
@@ -133,8 +151,8 @@ struct SLTPPerBook
     // hot paths short-circuit when the book has no SL/TP activity without
     // having to enumerate `openSlots`.
     size_t activeSlotCount{};
-    // Closes a price band cut, holding what they did not close. Not checkpointed: a restart drops them
-    // as it drops other in-flight state.
+    // Closes a price band cut, holding what they did not close. Checkpointed with the book, so a resume fires them
+    // again as the running engine would.
     std::vector<SLTPEntry> armed;
 };
 
@@ -181,6 +199,8 @@ public:
         // For a stop-loss or take-profit close, the position order it was spawned for: the close
         // drains that order's fired slot before anything else in the FIFO.
         std::optional<OrderID> closes{};
+        // When set, the covering step writes what it takes here.
+        SLTPCoverRecord* record{};
     };
 
     void resize(size_t bookCount);
@@ -204,6 +224,12 @@ public:
     // Remove all triggers and the order-info entry for an order whose
     // position has been forcibly closed (e.g. margin call).
     void removeOrder(BookId bookId, OrderID orderId);
+    // Gives back what a trade's covering took, last piece first: to the slot it came from while that slot lives, else
+    // to a slot rebuilt with its triggers at its place in the owner's FIFO.
+    void undoCover(BookId bookId, AgentId agentId, const SLTPCoverRecord& record);
+    // Remove everything an agent holds on every book, its triggers, slots, armed closes and side-store entries, when
+    // it leaves the venue: a close fired for it would trade for an account that no longer exists.
+    void removeAgent(AgentId agentId);
 
     // Debit the order's `orderInfo.remainingVolume` by the canceled
     // amount and purge the side-store entry if the residual reaches

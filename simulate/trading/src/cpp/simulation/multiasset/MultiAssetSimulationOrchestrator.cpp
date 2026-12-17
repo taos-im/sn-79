@@ -21,6 +21,8 @@
 #include <taosim/simulation/LifecycleNotice.hpp>
 #include <taosim/simulation/SharedResources.hpp>
 #include <taosim/simulation/SimulationManager.hpp>
+#include <taosim/simulation/StateHandshake.hpp>
+#include <taosim/simulation/ValidatorAnswer.hpp>
 #include <taosim/simulation/multiasset/MultiAssetError.hpp>
 #include <taosim/simulation/multiasset/serialization/MultiAssetValidatorRequest.hpp>
 #include <taosim/simulation/util.hpp>
@@ -136,6 +138,7 @@ struct Impl
     // are shared with SimulationManager, so one validator serves either run mode.
     std::unique_ptr<ipc::PosixMessageQueue> validatorReqQueue;
     std::unique_ptr<ipc::PosixMessageQueue> validatorResQueue;
+    StateHandshake handshake;
     // Checkpointing, populated only when ckptIntervalInSteps > 0. The pool is dedicated
     // (not the run pool, which is parked on the per-step barrier when a save is taken).
     std::unique_ptr<boost::asio::thread_pool> ckptPool;
@@ -147,6 +150,12 @@ struct Impl
     // Whether the last checkpoint before the run's first failure has been kept (or the failures came
     // with the checkpoint this run resumed).
     bool failureHandled{};
+    // fullDepthFirstState: states list every order until one is answered. Written by the completion only.
+    bool fullDepthPending{};
+    // From the validator's answer (canonical ids): listed whole until a state is answered. Written by the completion only.
+    std::set<BookId> fullDepthBooks;
+    // States published so far: every bookChecksumEvery-th carries the checksums. Written by the completion only.
+    uint64_t publishCount{};
 };
 
 //-------------------------------------------------------------------------
@@ -225,30 +234,6 @@ struct StepWallClock
 namespace
 {
 
-// The validator's answer in the responses SHM, mapped and unpacked. The mapping is kept with the unpacked object, whose
-// strings may point into it.
-struct ValidatorAnswer
-{
-    bipc::shared_memory_object shm;
-    bipc::mapped_region region;
-    msgpack::object_handle oh;
-};
-
-std::optional<ValidatorAnswer> readValidatorAnswer(size_t bytes)
-{
-    ValidatorAnswer answer;
-    answer.shm = bipc::shared_memory_object{
-        bipc::open_only, SimulationManager::s_remoteResponsesShmName.data(), bipc::read_write};
-    answer.region = bipc::mapped_region{answer.shm, bipc::read_write};
-    try {
-        answer.oh = msgpack::unpack(std::bit_cast<const char*>(answer.region.get_address()), bytes);
-    } catch (const std::exception& e) {
-        fmt::println("Error unpacking validator responses: {}", e.what());
-        return std::nullopt;
-    }
-    return answer;
-}
-
 }  // namespace
 
 void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadableStream> packed)
@@ -269,9 +254,16 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
 
     bipc::shared_memory_object shmReq{
         bipc::open_or_create, SimulationManager::s_statePublishShmName.data(), bipc::read_write};
-    shmReq.truncate(stream.size());
+    // Behind the handshake header once the validator answers with it.
+    const auto nonce = impl.handshake.next();
+    const bool headed = impl.handshake.headers();
+    const size_t headerSize = headed ? kHandshakeHeaderSize : 0;
+    const size_t requestSize = headerSize + stream.size();
+    shmReq.truncate(requestSize);
     bipc::mapped_region reqRegion{shmReq, bipc::read_write};
-    std::memcpy(reqRegion.get_address(), stream.data(), stream.size());
+    auto* reqBytes = static_cast<char*>(reqRegion.get_address());
+    if (headed) writeHandshakeHeader(reqBytes, nonce);
+    std::memcpy(reqBytes + headerSize, stream.data(), stream.size());
     wall.tState = StepWallClock::clock::now();
 
     // Both queues are drained before each send: a reply left in the response queue (by a validator
@@ -287,9 +279,15 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
     // validator one state behind for good (a state answered twice, the next never read). The answer names the state
     // it answers ("answers"); one naming another is dropped and the wait goes on.
     const Timestamp published = sims.front()->currentTimestamp();
-    std::optional<ValidatorAnswer> answer;
-    const auto resByteSize = ipc::sendAndAwaitReply(
-        *impl.validatorReqQueue, *impl.validatorResQueue, stream.size(),
+    //
+    // AND AN ANSWER NAMING ANOTHER NONCE: once states carry the handshake header only the answer to
+    // this state's nonce is its answer, and an unanswered state goes out again after 15 s.
+    //
+    // A STATE WITH THE HEADER ANSWERED WITHOUT IT GOES OUT AGAIN WITHOUT IT (AnswerWait), as do the states after
+    // it: only a validator rolled back to a release that cannot read the header answers so.
+    AnswerWait answerWait{SimulationManager::s_remoteResponsesShmName, impl.handshake, published, nonce};
+    const auto resByteSize = answerWait.await(
+        *impl.validatorReqQueue, *impl.validatorResQueue, requestSize,
         [] { return stopRequested(); },
         [](std::string_view what) {
             if (what == "stale") return;
@@ -298,16 +296,7 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
                 what == "send" ? SimulationManager::s_validatorReqMessageQueueName
                                : SimulationManager::s_validatorResMessageQueueName);
         },
-        std::chrono::milliseconds{200},
-        [&](size_t bytes) {
-            answer = readValidatorAnswer(bytes);
-            if (answer && !taosim::simulation::answersState(answer->oh.get(), published)) {
-                fmt::println("Dropped a validator answer to another state; waiting for the answer to {}", published);
-                answer.reset();
-                return false;
-            }
-            return true;
-        });
+        [&] { return writeWithoutHeader(shmReq, reqBytes, {stream.data(), stream.size()}); });
     if (!resByteSize) {
         fmt::println("Stop requested while waiting for the validator; this step goes unanswered");
         return;
@@ -316,6 +305,13 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
     for (const auto& sim : sims) {
         sim->exchange()->accountsDelivered();
     }
+    impl.fullDepthPending = false;
+    impl.fullDepthBooks.clear();
+    // An answer dropped in the wait may have carried the validator's one ask for every account in full.
+    if (answerWait.droppedAskedFullAccounts()) {
+        for (const auto& sim : sims) sim->exchange()->requestFullAccounts();
+    }
+    const auto& answer = answerWait.answer();
     if (!answer) return;
     const msgpack::object obj = answer->oh.get();
     wall.tParse = StepWallClock::clock::now();
@@ -396,6 +392,10 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
             }
             continue;
         }
+        if (named && k.as<std::string_view>() == "fullDepthBooks") {
+            taosim::simulation::serialization::readFullDepthBooks(v, impl.fullDepthBooks);
+            continue;
+        }
         if (obj.via.map.size == 1 || (named && k.as<std::string_view>() == "responses")) {
             responsesObj = &v;
         }
@@ -403,11 +403,15 @@ void publishState(Impl& impl, std::span<const taosim::serialization::HumanReadab
     if (responsesObj == nullptr) return;
     if (responsesObj->type != msgpack::type::ARRAY || responsesObj->via.array.size == 0) return;
 
+    const auto late = taosim::simulation::readLateStates(obj);
     std::vector<Message::Ptr> responses;
     size_t refusedForDelay{};
     for (const auto& response : responsesObj->via.array) {
         try {
-            responses.push_back(unpackResponse(response));
+            auto msg = unpackResponse(response);
+            // A late answer's instructions name the state it was computed on, for the records they write.
+            taosim::simulation::tagLateAnswer(response, msg, late);
+            responses.push_back(std::move(msg));
         } catch (const taosim::simulation::InstructionDelayRefused&) {
             ++refusedForDelay;
         } catch (const std::exception& e) {
@@ -901,6 +905,15 @@ void MultiAssetSimulationOrchestrator::run()
     } else {
         fmt::println("  master seed   : unset (backgrounds keep their own rngSeed)");
     }
+    // One flag for the process: every realization's trades are packed by the same code.
+    Trade::packRemaining = cfg.tradeRemaining;
+    fmt::println("  trade remains : {}", cfg.tradeRemaining ? "published (Tr, Mr; ghosts as cancels)" : "off");
+    m_impl->fullDepthPending = cfg.fullDepthFirstState;
+    fmt::println("  first state   : {}", cfg.fullDepthFirstState ? "every order of every book" : "as configured");
+    if (cfg.bookChecksumEvery) {
+        fmt::println("  checksums     : every {} states, best {} levels a side", cfg.bookChecksumEvery,
+            cfg.bookChecksumDepth ? fmt::to_string(cfg.bookChecksumDepth) : "all");
+    }
     fmt::println("  constructed   : {} Simulation(s)", m_impl->simulations.size());
 
     auto& sims = m_impl->simulations;
@@ -986,7 +999,12 @@ void MultiAssetSimulationOrchestrator::run()
                         packed[i] = taosim::serialization::HumanReadableStream{1uz << 22};
                         msgpack::pack(packed[i], taosim::simulation::serialization::ValidatorRequest{
                             .simulations = std::span{sims}.subspan(i, 1),
-                            .logDir = sims[i]->logDir()
+                            .logDir = sims[i]->logDir(),
+                            .fullDepth = impl.fullDepthPending,
+                            .fullDepthBooks = impl.fullDepthBooks,
+                            .publishIndex = impl.publishCount,
+                            .checksumEvery = impl.config.bookChecksumEvery,
+                            .checksumDepth = impl.config.bookChecksumDepth
                         });
                     } catch (const std::exception& e) {
                         fmt::println("publishState error (continuing): {}", e.what());
@@ -1001,6 +1019,7 @@ void MultiAssetSimulationOrchestrator::run()
                 } catch (const std::exception& e) {
                     fmt::println("publishState error (continuing): {}", e.what());
                 }
+                ++impl.publishCount;
             }
             for (const auto& sim : sims) {
                 sim->exchange()->L3Record().clear();
@@ -1087,7 +1106,12 @@ void MultiAssetSimulationOrchestrator::run()
                                     packed[idx] = taosim::serialization::HumanReadableStream{1uz << 22};
                                     msgpack::pack(packed[idx], taosim::simulation::serialization::ValidatorRequest{
                                         .simulations = std::span{sims}.subspan(idx, 1),
-                                        .logDir = sim->logDir()
+                                        .logDir = sim->logDir(),
+                                        .fullDepth = impl.fullDepthPending,
+                                        .fullDepthBooks = impl.fullDepthBooks,
+                                        .publishIndex = impl.publishCount,
+                                        .checksumEvery = impl.config.bookChecksumEvery,
+                                        .checksumDepth = impl.config.bookChecksumDepth
                                     });
                                 } catch (const std::exception& e) {
                                     fmt::println("publishState error (continuing): {}", e.what());

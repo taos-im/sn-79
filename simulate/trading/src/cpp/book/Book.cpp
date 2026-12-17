@@ -250,6 +250,7 @@ void Book::placeOrder(const MarketOrder::Ptr& order)
     using namespace taosim::util;
 
     m_order2clientCtx[order->id()].instrSeq = m_simulation->currentInstructionSeq();
+    m_order2clientCtx[order->id()].resume = m_simulation->resumeCount();
     const auto clientCtx = m_order2clientCtx.at(order->id());
     const auto slip = order->maxSlippage();
     const auto priceDecimals =
@@ -289,6 +290,7 @@ void Book::placeOrder(const MarketOrder::Ptr& order)
 void Book::placeOrder(const LimitOrder::Ptr& order)
 {
     m_order2clientCtx[order->id()].instrSeq = m_simulation->currentInstructionSeq();
+    m_order2clientCtx[order->id()].resume = m_simulation->resumeCount();
     const auto clientCtx = m_order2clientCtx.at(order->id());
 
     if (order->direction() == OrderDirection::BUY) {
@@ -545,7 +547,15 @@ bool Book::cancelOrder(OrderID orderId, std::optional<taosim::decimal_t> volumeT
 std::optional<Book::Departure> Book::departure(OrderID orderId) const noexcept
 {
     const auto it = m_departures.find(orderId);
-    return it != m_departures.end() ? std::make_optional(it->second) : std::nullopt;
+    return it != m_departures.end() ? std::make_optional(it->second.cause) : std::nullopt;
+}
+
+//-------------------------------------------------------------------------
+
+std::optional<AgentId> Book::departedOwner(OrderID orderId) const noexcept
+{
+    const auto it = m_departures.find(orderId);
+    return it != m_departures.end() ? it->second.owner : std::nullopt;
 }
 
 //-------------------------------------------------------------------------
@@ -668,7 +678,9 @@ void Book::unregisterLimitOrder(const LimitOrder::Ptr& order, Departure cause)
 {
     m_signals.unregister(order, m_id);
     m_orderIdMap.erase(order->id());
-    if (m_departures.insert_or_assign(order->id(), cause).second) {
+    const auto ctx = m_order2clientCtx.find(order->id());
+    const auto owner = ctx != m_order2clientCtx.end() ? std::optional{ctx->second.agentId} : std::nullopt;
+    if (m_departures.insert_or_assign(order->id(), DepartureRecord{.cause = cause, .owner = owner}).second) {
         m_departureQueue.push_back(order->id());
         while (m_departureQueue.size() > s_departureCapacity) {
             m_departures.erase(m_departureQueue.front());
@@ -678,7 +690,7 @@ void Book::unregisterLimitOrder(const LimitOrder::Ptr& order, Departure cause)
     if (m_unregisteredCapacity > 0) {
         if (const auto it = m_order2clientCtx.find(order->id()); it != m_order2clientCtx.end()) {
             const bool inserted = m_unregistered.insert_or_assign(
-                order->id(), UnregisteredOrder{.order = order, .ctx = it->second}).second;
+                order->id(), UnregisteredOrder{.order = order, .ctx = it->second, .at = m_unregisteredClock}).second;
             if (inserted) { m_unregisteredQueue.push_back(order->id()); }
             while (m_unregisteredQueue.size() > m_unregisteredCapacity) {
                 m_unregistered.erase(m_unregisteredQueue.front());
@@ -687,6 +699,31 @@ void Book::unregisterLimitOrder(const LimitOrder::Ptr& order, Departure cause)
         }
     }
     m_order2clientCtx.erase(order->id());
+}
+
+//-------------------------------------------------------------------------
+
+void Book::retainUnregisteredOrders(uint64_t clock, uint64_t horizon, size_t ceiling) noexcept
+{
+    m_unregisteredClock = clock;
+    m_unregisteredCapacity = ceiling;
+    while (!m_unregisteredQueue.empty()) {
+        const auto it = m_unregistered.find(m_unregisteredQueue.front());
+        if (it != m_unregistered.end()) {
+            if (it->second.at + horizon > clock) { break; }
+            m_unregistered.erase(it);
+        }
+        m_unregisteredQueue.pop_front();
+    }
+}
+
+//-------------------------------------------------------------------------
+
+void Book::restoreUnregisteredOrder(OrderID orderId, UnregisteredOrder departed)
+{
+    if (m_unregistered.insert_or_assign(orderId, std::move(departed)).second) {
+        m_unregisteredQueue.push_back(orderId);
+    }
 }
 
 //-------------------------------------------------------------------------
@@ -824,6 +861,7 @@ taosim::decimal_t Book::processAgainstTheBuyQueue(const Order::Ptr& order, taosi
             m_simulation->logDebug(
                 "BOOK {} : ORDER #{} REMAINDER {} WITHOUT RESERVATION (GHOSTED)",
                 m_id, iop->id(), iop->totalVolume());
+            if (Trade::packRemaining) m_signals.ghost(iop, iop->volume(), m_id);
             bestBuyDeque->updateVolume(-iop->totalVolume());
             iop->setVolume(0_dec);
             m_topOfBook.invalidate();
@@ -841,9 +879,10 @@ taosim::decimal_t Book::processAgainstTheBuyQueue(const Order::Ptr& order, taosi
             m_simulation->logDebug("{} | AGENT #{} BOOK {} : QUOTE : {}  BASE : {}", m_simulation->currentTimestamp(), restCtx.agentId, m_id, *restingBalances.quote, restingBalances.base);
         }
 
+        Trade::Ptr trade;
         if (usedVolume > 0_dec) {
             processedQuote += usedVolume * bestBuyDeque->price();
-            logTrade(
+            trade = logTrade(
                 m_simulation->currentTimestamp(),
                 OrderDirection::SELL,
                 order->id(),
@@ -879,6 +918,10 @@ taosim::decimal_t Book::processAgainstTheBuyQueue(const Order::Ptr& order, taosi
         }
 
         bestBuyDeque->updateVolume(iop->totalVolume() - restingTotalVolumeBefore);
+        if (trade && trade->m_remaining) {
+            trade->m_remaining->aggressing = order->volume();
+            trade->m_remaining->resting = iop->volume();
+        }
         m_topOfBook.invalidate();
 
         // Ghost order: leave fully filled resting orders in place for reconciliation
@@ -1033,6 +1076,7 @@ taosim::decimal_t Book::processAgainstTheSellQueue(const Order::Ptr& order, taos
             m_simulation->logDebug(
                 "BOOK {} : ORDER #{} REMAINDER {} WITHOUT RESERVATION (GHOSTED)",
                 m_id, iop->id(), iop->totalVolume());
+            if (Trade::packRemaining) m_signals.ghost(iop, iop->volume(), m_id);
             bestSellDeque->updateVolume(-iop->totalVolume());
             iop->setVolume(0_dec);
             m_topOfBook.invalidate();
@@ -1051,9 +1095,10 @@ taosim::decimal_t Book::processAgainstTheSellQueue(const Order::Ptr& order, taos
                 m_simulation->currentTimestamp(), restCtx.agentId, m_id, *restingBalances.quote, restingBalances.base);
         }
 
+        Trade::Ptr trade;
         if (usedVolume > 0_dec) {
             processedQuote += usedVolume * bestSellDeque->price();
-            logTrade(
+            trade = logTrade(
                 m_simulation->currentTimestamp(),
                 OrderDirection::BUY,
                 order->id(),
@@ -1089,6 +1134,10 @@ taosim::decimal_t Book::processAgainstTheSellQueue(const Order::Ptr& order, taos
         }
 
         bestSellDeque->updateVolume(iop->totalVolume() - restingTotalVolumeBefore);
+        if (trade && trade->m_remaining) {
+            trade->m_remaining->aggressing = order->volume();
+            trade->m_remaining->resting = iop->volume();
+        }
         m_topOfBook.invalidate();
 
         // Ghost order: leave fully filled resting orders in place for reconciliation
@@ -1152,6 +1201,8 @@ taosim::book::TickContainer* Book::preventSelfTrade(
     // the proxy serves remote agents, and a local agent's notice rode every validator request (background agents
     // self-cross under the default CO) only to be dropped there.
     auto notifyOwnerCancelled = [&](OrderID orderId, AgentId ownerId, taosim::decimal_t volume) {
+        // Called only where the incoming order's whole remaining volume is cancelled.
+        m_simulation->exchange()->markCancelledInFull(m_id, orderId);
         if (ownerId < 0) return;
         auto* proxy = m_simulation->proxy();
         // DIAGNOSTIC: say whether the notice is dispatched or dropped. "Did it fire" has to be answered
@@ -1180,6 +1231,10 @@ taosim::book::TickContainer* Book::preventSelfTrade(
 
     auto cancelAndLog = [&](OrderID orderId, std::optional<taosim::decimal_t> volume = {}) {
         if (cancelOrder(orderId, volume)) {
+            // Without a volume the resting order is cancelled whole; with one, decrement-and-cancel only shrinks it.
+            if (!volume.has_value()) {
+                m_simulation->exchange()->markCancelledInFull(m_id, orderId);
+            }
             taosim::event::Cancellation cancellation{orderId, volume};
             m_simulation->exchange()->signals().at(m_id)->cancelLog(CancellationWithLogContext(
                 cancellation,
@@ -1324,6 +1379,44 @@ void Book::clearFilledOrders() noexcept
     impl(m_buyQueue);
     impl(m_sellQueue);
     m_topOfBook.invalidate();
+}
+
+//-------------------------------------------------------------------------
+
+size_t Book::clearFilledOrdersOf(AgentId agentId) noexcept
+{
+    static const taosim::decimal_t zero = 0_dec;
+    size_t removed{};
+    auto impl = [&](auto&& side) {
+        for (auto it = side.begin(); it != side.end(); ) {
+            if (!it->mayHoldGhosts()) {
+                ++it;
+                continue;
+            }
+            for (auto orderIt = it->begin(); orderIt != it->end(); ) {
+                const auto ctx = m_order2clientCtx.find((*orderIt)->id());
+                if ((*orderIt)->volume() == zero && ctx != m_order2clientCtx.end() && ctx->second.agentId == agentId) {
+                    unregisterLimitOrder(*orderIt, Departure::FILLED);
+                    orderIt = it->erase(orderIt);
+                    ++removed;
+                } else {
+                    ++orderIt;
+                }
+            }
+            // Its other ghosts stay, and so does the mark, for the next clear.
+            if (it->empty()) {
+                it = side.erase(it);
+                m_topOfBook.invalidate();
+            } else {
+                ++it;
+            }
+        }
+    };
+
+    impl(m_buyQueue);
+    impl(m_sellQueue);
+    m_topOfBook.invalidate();
+    return removed;
 }
 
 //-------------------------------------------------------------------------

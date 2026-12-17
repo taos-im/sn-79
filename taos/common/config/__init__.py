@@ -170,6 +170,14 @@ def add_miner_args(cls, parser):
         default=False,
     )
 
+    parser.add_argument(
+        "--neuron.no_binary_wire",
+        action="store_true",
+        help="Serve the JSON route only. By default the miner also serves the binary route, which validators use once "
+             "its replies say it reads it.",
+        default=False,
+    )
+
 
 def add_validator_args(cls, parser):
     """Add validator specific arguments to the parser."""
